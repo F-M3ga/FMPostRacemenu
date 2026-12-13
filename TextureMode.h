@@ -29,10 +29,7 @@ namespace FMST::Tex
 		// than the texture's average. Works on very dark or black hair textures (the shape is in the alpha).
 		bool dye{ false };
 
-		// neck seam (head texture): multiplies the colour, full at the bottom edge (the neck), fading out
-		// smoothly upwards over neckHeight of the texture
-		float neck[3]{ 1.0f, 1.0f, 1.0f };
-		float neckHeight{ 0.0f };
+		bool copy{ false };  // no colour work at all: the texture is shown as it is (skin set normal / specular maps)
 
 		float detail{ 0.0f };      // -1 smooth (blur) .. 1 sharp, after the recolour
 		float detailSize{ 1.0f };  // the size of the details it works on (1 = pores and small spots)
@@ -57,13 +54,55 @@ namespace FMST::Tex
 		bool operator==(const Match&) const = default;
 	};
 
+	// which texture of the material a slot replaces
+	enum Field : int
+	{
+		kDiffuse = 0,
+		kFaceTintTex = 1,   // FaceGen tint (makeup)
+		kNormal = 2,        // _msn / _n
+		kRimSoft = 3,       // subsurface / soft lighting (_sk on skin)
+		kSpecBack = 4,      // specular / back lighting (_s)
+		kFaceDetail = 5,    // FaceGen detail map
+		kFaceSubsurface = 6 // FaceGen subsurface (_sk on the head)
+	};
+
+	// Neck seam blend: the colour near the seam between head and body is nudged so both meet.
+	// `mult` is how the head should change to look like the body there (head x mult = body); this texture
+	// gets mult ^ exponent (head: 0..1, body: -1..0, 0 = no blend), full at the seam, fading out over `width`.
+	struct Seam
+	{
+		float exponent{ 0.0f };
+		float mult[3]{ 1.0f, 1.0f, 1.0f };  // manual part of the correction
+		float width{ 0.15f };               // how far the blend reaches (texture size = 1)
+		bool fromBottom{ true };            // no mesh seam: blend from the bottom edge (head) or the top edge (body)
+		std::vector<float> uv;              // seam points in this texture (u, v, u, v ...), from the meshes
+
+		// auto: measure the colours on both sides of the seam (as the skin shader draws them) and add the
+		// correction that makes them equal
+		bool autoOn{ false };
+		std::vector<float> pairs;  // head u, v, body u, v for each seam point
+		std::string bodyPath;
+		Params bodyParams;
+		float bodyTint[3]{ 1, 1, 1 };
+		std::string headPath;
+		Params headParams;
+		Match headMatch;           // the head's face match (may be off)
+		std::string headTintPath;  // FaceGen tint (makeup) texture of the head, if it is a file
+		float headTintFallback[3]{ 1, 1, 1 };
+
+		bool operator==(const Seam&) const = default;
+	};
+
 	// main thread: (re)colour the diffuse texture of this property's material.
 	// a_slot: -1 takes a free slot; the slot index is written back.
 	// When the copy is ready the material's diffuse texture is swapped, but only if the property
 	// still shows a_ours (so nothing happens when the game rebuilt the character meanwhile).
-	// a_faceTint: the copy replaces the FaceGen tint texture (makeup) instead of the diffuse
+	// a_field: which texture of the material the copy replaces (Field; 1 = the FaceGen tint / makeup)
 	bool Request(RE::BSLightingShaderProperty* a_lsp, RE::BSShaderMaterial* a_ours, const std::string& a_path,
-		const Params& a_params, const Match& a_match, int& a_slot, bool a_faceTint = false);
+		const Params& a_params, const Match& a_match, int& a_slot, int a_field = kDiffuse, const Seam& a_seam = {});
+
+	// a file exists (loose, through the game's file system, so mod managers work) - main thread, cached
+	bool LooseFileExists(const std::string& a_dataPath);
 
 	// main thread: free a slot (the caller puts the original diffuse back)
 	// a_ours: only this material stops using the slot (it stays for the other parts that share it);

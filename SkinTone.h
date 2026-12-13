@@ -101,7 +101,38 @@ namespace FMST
 		float neckTone{ 1.0f };    // 0.8 .. 1.2
 		float neckWarmth{ 0.0f };  // -1 cooler .. 1 warmer
 		float neckHeight{ 0.15f }; // how far up the head texture the change reaches (part of its height)
+
+		// 0.3
+		bool neckHead{ true };    // blend the neck end of the head
+		bool neckBody{ false };   // blend the neck end of the body (top of the body skin)
+		bool neckAuto{ false };   // experimental: measure both sides of the seam and match them
+		char skinSet[160]{};      // skin source: a skin set folder (relative to Data); empty = as it is
+		char headSet[160]{};      // head source when the head is independent: empty = same as the skin, "-" = as it is
 	};
+
+	// mod-wide settings (Data\SKSE\Plugins\FMPostRacemenu\Settings.ini)
+	struct Settings
+	{
+		bool raceMenuTakesOver{ true };  // RaceMenu wins over this mod for the player (= "wins over RaceMenu" off)
+		bool winTextureMods{ true };     // keep our look when another mod puts another skin texture on a character
+		bool winCustomSkins{ false };    // skin sets also replace custom follower skins
+		// experimental features (Troubleshoot tab)
+		bool expShaderMode{ false };  // shader mode (no texture copy; can make the face too dark)
+		bool expMeshSeam{ false };    // neck seam follows the real seam from the meshes instead of the texture edge
+		bool expAutoNeck{ false };    // auto neck match (needs the meshes too)
+		bool expFullSet{ false };     // skin sets also bring their normal / specular / subsurface maps
+		std::string skinRoots{ "BodySkin;textures\\BodyChange;textures\\FMPostRacemenu\\Skins" };
+	};
+	Settings GetSettings();
+	void SetSettings(const Settings& a_settings);
+
+	// skin sets: folders with skin textures (femalebody_1.dds, femalehead.dds ...) under the skin roots
+	struct SkinSet
+	{
+		std::string id;    // folder, relative to Data
+		std::string name;  // for the menu
+	};
+	std::vector<SkinSet> SkinSets(bool a_rescan = false);
 
 	// the head's controls: the skin's, or its own when headIndependent is on
 	Values HeadView(const Values& a_values);

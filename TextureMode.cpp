@@ -41,12 +41,13 @@ namespace FMST::Tex
 				RE::BSShaderMaterial* ours{ nullptr };
 			};
 			std::vector<User> users;
-			bool faceTint{ false };  // shown as the FaceGen tint texture, not the diffuse
+			int field{ kDiffuse };  // which texture of the material it replaces
 			bool ready{ false };     // the recoloured texture is on the GPU
 			// what this slot makes
 			std::string keyPath;
 			Params keyParams;
 			Match keyMatch;
+			Seam keySeam;
 		};
 		std::array<Slot, kSlots> g_slots;
 		int g_initState{ 0 };  // 0 not tried, 1 ready, -1 failed
@@ -70,8 +71,8 @@ namespace FMST::Tex
 			File file;
 			Params params;
 			Match match;
-			File bodyFile;
-			File tintFile;
+			Seam seam;
+			std::map<std::string, File> files;  // every other texture this job reads (body, tint, seam)
 		};
 
 		std::mutex g_jobLock;
@@ -447,33 +448,93 @@ namespace FMST::Tex
 		}
 
 		// ---------------------------------------------------------------- neck seam
-		// head texture: colour multiplied by a_p.neck, full at the bottom edge, fading out with a smoothstep
-		void Neck(DirectX::ScratchImage& a_img, const Params& a_p)
+		// weight 1 at the seam, 0 from `width` on: from the mesh seam points (distance in the texture), or
+		// from the bottom / top edge when the meshes gave none. Made on a coarse grid, read back smoothly.
+		struct SeamField
 		{
-			const float height = std::clamp(a_p.neckHeight, 0.0f, 1.0f);
-			if (height < 0.005f || (std::fabs(a_p.neck[0] - 1.0f) < 0.001f && std::fabs(a_p.neck[1] - 1.0f) < 0.001f && std::fabs(a_p.neck[2] - 1.0f) < 0.001f)) {
-				return;
-			}
-			const DirectX::Image* img = a_img.GetImage(0, 0, 0);
-			const float h = static_cast<float>(img->height);
-			for (std::size_t y = 0; y < img->height; ++y) {
-				// v = 0 at the top, 1 at the bottom (the neck); weight 1 at the bottom, 0 above the blend
-				const float v = (static_cast<float>(y) + 0.5f) / h;
-				float t = std::clamp((v - (1.0f - height)) / height, 0.0f, 1.0f);
-				t = t * t * (3.0f - 2.0f * t);  // smoothstep
-				if (t <= 0.0f) {
-					continue;
-				}
-				float m[3];
-				for (int c = 0; c < 3; ++c) {
-					m[c] = 1.0f + (a_p.neck[c] - 1.0f) * t;
-				}
-				std::uint8_t* p = img->pixels + y * img->rowPitch;
-				for (std::size_t x = 0; x < img->width; ++x, p += 4) {
-					for (int c = 0; c < 3; ++c) {
-						p[c] = static_cast<std::uint8_t>(std::clamp(p[c] * m[c], 0.0f, 255.0f) + 0.5f);
+			static constexpr int kN = 160;
+			std::vector<float> w;
+
+			SeamField(const Seam& a_s)
+			{
+				w.assign(kN * kN, 0.0f);
+				const float width = std::clamp(a_s.width, 0.005f, 1.0f);
+				const std::size_t pts = a_s.uv.size() / 2;
+				for (int j = 0; j < kN; ++j) {
+					const float v = (j + 0.5f) / kN;
+					for (int i = 0; i < kN; ++i) {
+						const float u = (i + 0.5f) / kN;
+						float d;
+						if (pts > 0) {
+							float best = 1e9f;
+							for (std::size_t k = 0; k < pts; ++k) {
+								const float du = u - a_s.uv[2 * k];
+								const float dv = v - a_s.uv[2 * k + 1];
+								best = std::min(best, du * du + dv * dv);
+							}
+							d = std::sqrt(best);
+						} else {
+							d = a_s.fromBottom ? 1.0f - v : v;
+						}
+						float t = std::clamp(1.0f - d / width, 0.0f, 1.0f);
+						w[j * kN + i] = t * t * (3.0f - 2.0f * t);  // smoothstep
 					}
 				}
+			}
+
+			float At(float a_u, float a_v) const
+			{
+				const float x = std::clamp(a_u * kN - 0.5f, 0.0f, kN - 1.001f);
+				const float y = std::clamp(a_v * kN - 0.5f, 0.0f, kN - 1.001f);
+				const int x0 = static_cast<int>(x), y0 = static_cast<int>(y);
+				const float fx = x - x0, fy = y - y0;
+				const float a = w[y0 * kN + x0], b = w[y0 * kN + x0 + 1];
+				const float c = w[(y0 + 1) * kN + x0], d = w[(y0 + 1) * kN + x0 + 1];
+				return (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
+			}
+		};
+
+		void Neck(DirectX::ScratchImage& a_img, const Seam& a_s, const std::array<float, 3>& a_mult)
+		{
+			if (std::fabs(a_mult[0] - 1.0f) < 0.001f && std::fabs(a_mult[1] - 1.0f) < 0.001f && std::fabs(a_mult[2] - 1.0f) < 0.001f) {
+				return;
+			}
+			const SeamField field(a_s);
+			const DirectX::Image* img = a_img.GetImage(0, 0, 0);
+			const float w = static_cast<float>(img->width);
+			const float h = static_cast<float>(img->height);
+			for (std::size_t y = 0; y < img->height; ++y) {
+				const float v = (static_cast<float>(y) + 0.5f) / h;
+				std::uint8_t* p = img->pixels + y * img->rowPitch;
+				for (std::size_t x = 0; x < img->width; ++x, p += 4) {
+					const float t = field.At((static_cast<float>(x) + 0.5f) / w, v);
+					if (t <= 0.0f) {
+						continue;
+					}
+					for (int c = 0; c < 3; ++c) {
+						const float m = 1.0f + (a_mult[c] - 1.0f) * t;
+						p[c] = static_cast<std::uint8_t>(std::clamp(p[c] * m, 0.0f, 255.0f) + 0.5f);
+					}
+				}
+			}
+		}
+
+		// small average around a point, so single pores or freckles do not decide a seam point
+		void SampleAvg(const DirectX::Image& a_img, float a_u, float a_v, std::uint8_t a_out[4])
+		{
+			const float d = 2.0f / static_cast<float>(std::max<std::size_t>(a_img.width, 1));
+			int sum[4]{};
+			static constexpr float kOff[5][2]{ { 0, 0 }, { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } };
+			for (auto& o : kOff) {
+				const float u = std::clamp(a_u + o[0] * d, 0.0f, 0.9999f);
+				const float v = std::clamp(a_v + o[1] * d, 0.0f, 0.9999f);
+				const auto* px = PixelAt(a_img, u, v);
+				for (int c = 0; c < 4; ++c) {
+					sum[c] += px[c];
+				}
+			}
+			for (int c = 0; c < 4; ++c) {
+				a_out[c] = static_cast<std::uint8_t>(sum[c] / 5);
 			}
 		}
 
@@ -566,6 +627,89 @@ namespace FMST::Tex
 			return k;
 		}
 
+		// head texture settings as they will really be used: exact colour solved, face match applied
+		Params Prepare(const DirectX::Image& a_src, const Params& a_p, const Match& a_m, const DirectX::Image* a_body,
+			const DirectX::Image* a_tint, const std::string& a_path, bool a_log)
+		{
+			Params params = ResolveExact(a_src, a_p, a_log ? a_path.c_str() : "");
+			if (a_m.on && a_m.strength > 0.0f && a_body) {
+				Match m = a_m;
+				m.bodyParams = ResolveExact(*a_body, m.bodyParams, a_log ? "(body, for the face match)" : "");  // the body as it will really look
+				if (auto target = BodyAverage(*a_body, m)) {
+					const auto k = FaceCorrection(a_src, a_tint, params, a_m, *target);
+					for (int c = 0; c < 3; ++c) {
+						params.color[c] *= k[c];
+					}
+					if (a_log) {
+						logger::info("Face match {}: x {:.2f} {:.2f} {:.2f}{}", a_path, k[0], k[1], k[2], a_tint ? "" : " (no tint file)");
+					}
+				}
+			}
+			return params;
+		}
+
+		// auto neck: per channel, the factor for the head's seam colour that makes it the body's seam
+		// colour, both as the skin shader draws them
+		std::optional<std::array<float, 3>> AutoNeck(const DirectX::Image& a_body, const Params& a_bodyP, const float a_bodyTint[3],
+			const DirectX::Image& a_head, const Params& a_headP, const DirectX::Image* a_tint, const float a_tintFallback[3],
+			const std::vector<float>& a_pairs)
+		{
+			const Curve bodyCurve(a_bodyP);
+			const Curve headCurve(a_headP);
+			std::vector<std::array<float, 9>> pts;  // head rgb, head tint rgb, body drawn rgb
+			const std::size_t n = a_pairs.size() / 4;
+			pts.reserve(n);
+			for (std::size_t k = 0; k < n; ++k) {
+				const float hu = a_pairs[4 * k], hv = a_pairs[4 * k + 1], bu = a_pairs[4 * k + 2], bv = a_pairs[4 * k + 3];
+				std::uint8_t hin[4], bin[4];
+				SampleAvg(a_head, hu, hv, hin);
+				SampleAvg(a_body, bu, bv, bin);
+				if (hin[0] + hin[1] + hin[2] < 15 || bin[0] + bin[1] + bin[2] < 15) {
+					continue;  // empty texture area
+				}
+				float hp[3], bp[3];
+				headCurve.Apply(hin, hp);
+				bodyCurve.Apply(bin, bp);
+				std::array<float, 9> p{ hp[0], hp[1], hp[2], a_tintFallback[0], a_tintFallback[1], a_tintFallback[2], 0, 0, 0 };
+				if (a_tint) {
+					std::uint8_t t[4];
+					SampleAvg(*a_tint, hu, hv, t);
+					p[3] = t[0] / 255.0f;
+					p[4] = t[1] / 255.0f;
+					p[5] = t[2] / 255.0f;
+				}
+				for (int c = 0; c < 3; ++c) {
+					p[6 + c] = Skin(bp[c], a_bodyTint[c]);
+				}
+				pts.push_back(p);
+			}
+			if (pts.size() < 8) {
+				return std::nullopt;
+			}
+			std::array<float, 3> k{ 1, 1, 1 };
+			for (int c = 0; c < 3; ++c) {
+				double target = 0;
+				for (auto& p : pts) {
+					target += p[6 + c];
+				}
+				target /= pts.size();
+				auto mean = [&](float a_k) {
+					double s = 0;
+					for (auto& p : pts) {
+						s += Skin(std::min(1.0f, p[c] * a_k), p[3 + c]);
+					}
+					return s / pts.size();
+				};
+				float lo = std::log(0.5f), hi = std::log(2.0f);
+				for (int it = 0; it < 20; ++it) {
+					const float mid = 0.5f * (lo + hi);
+					(mean(std::exp(mid)) < target ? lo : hi) = mid;
+				}
+				k[c] = std::clamp(std::exp(0.5f * (lo + hi)), 0.6f, 1.6f);
+			}
+			return k;
+		}
+
 		// game thread: make the GPU texture and show it through the slot
 		// put the slot's texture on one of its materials (main thread)
 		void ShowOn(Slot& a_s, const Slot::User& a_u)
@@ -574,16 +718,45 @@ namespace FMST::Tex
 				return;  // the part got another material since (reset, rebuilt)
 			}
 			auto mat = static_cast<RE::BSLightingShaderMaterialBase*>(a_u.ours);
-			if (!a_s.faceTint) {
+			const bool faceGen = mat->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen;
+			auto fg = static_cast<RE::BSLightingShaderMaterialFacegen*>(mat);
+			switch (a_s.field) {
+			case kDiffuse:
 				mat->diffuseTexture = a_s.tex;
-			} else if (mat->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
-				static_cast<RE::BSLightingShaderMaterialFacegen*>(mat)->tintTexture = a_s.tex;
+				break;
+			case kNormal:
+				mat->normalTexture = a_s.tex;
+				break;
+			case kRimSoft:
+				mat->rimSoftLightingTexture = a_s.tex;
+				break;
+			case kSpecBack:
+				mat->specularBackLightingTexture = a_s.tex;
+				break;
+			case kFaceTintTex:
+				if (faceGen) {
+					fg->tintTexture = a_s.tex;
+				}
+				break;
+			case kFaceDetail:
+				if (faceGen) {
+					fg->detailTexture = a_s.tex;
+				}
+				break;
+			case kFaceSubsurface:
+				if (faceGen) {
+					fg->subsurfaceTexture = a_s.tex;
+				}
+				break;
+			default:
+				break;
 			}
 		}
 
-		bool SameKey(const Slot& a_s, const std::string& a_path, const Params& a_params, const Match& a_match, bool a_faceTint)
+		bool SameKey(const Slot& a_s, const std::string& a_path, const Params& a_params, const Match& a_match, int a_field, const Seam& a_seam)
 		{
-			return a_s.used && a_s.faceTint == a_faceTint && a_s.keyPath == a_path && a_s.keyParams == a_params && a_s.keyMatch == a_match;
+			return a_s.used && a_s.field == a_field && a_s.keyPath == a_path && a_s.keyParams == a_params && a_s.keyMatch == a_match &&
+			       a_s.keySeam == a_seam;
 		}
 
 		bool HasUser(const Slot& a_s, RE::BSShaderMaterial* a_ours)
@@ -642,43 +815,80 @@ namespace FMST::Tex
 			if (g_clearCache.exchange(false)) {
 				g_cache.clear();
 			}
-			auto decoded = Decode(a_job.path, a_job.file);
-			if (!decoded) {
+			auto self = Decode(a_job.path, a_job.file);
+			if (!self) {
 				return;
 			}
-			const DirectX::Image* src = decoded->GetImage(0, 0, 0);
-
-			Params params = ResolveExact(*src, a_job.params, a_job.path.c_str());
-			if (a_job.match.on && a_job.match.strength > 0.0f) {
-				auto body = Decode(a_job.match.bodyPath, a_job.bodyFile);
-				auto tint = a_job.match.faceTintPath.empty() ? nullptr : Decode(a_job.match.faceTintPath, a_job.tintFile);
-				// the face texture may have been pushed out of the cache by the two above
-				decoded = Decode(a_job.path, a_job.file);
-				if (!decoded) {
-					return;
+			// every image is held here, so the small cache can not drop one we still use
+			auto get = [&](const std::string& a_path) -> std::shared_ptr<DirectX::ScratchImage> {
+				if (a_path.empty()) {
+					return nullptr;
 				}
-				src = decoded->GetImage(0, 0, 0);
-				if (body) {
-					Match m = a_job.match;
-					m.bodyParams = ResolveExact(*body->GetImage(0, 0, 0), m.bodyParams, "(body, for the face match)");  // the body as it will really look
-					if (auto target = BodyAverage(*body->GetImage(0, 0, 0), m)) {
-						const auto k = FaceCorrection(*src, tint ? tint->GetImage(0, 0, 0) : nullptr, params, a_job.match, *target);
-						for (int c = 0; c < 3; ++c) {
-							params.color[c] *= k[c];
+				if (a_path == a_job.path) {
+					return self;
+				}
+				auto it = a_job.files.find(a_path);
+				return Decode(a_path, it != a_job.files.end() ? it->second : nullptr);
+			};
+			auto img = [](const std::shared_ptr<DirectX::ScratchImage>& a_s) -> const DirectX::Image* {
+				return a_s ? a_s->GetImage(0, 0, 0) : nullptr;
+			};
+			const DirectX::Image* src = img(self);
+
+			std::shared_ptr<DirectX::ScratchImage> body, tint;
+			if (a_job.match.on && a_job.match.strength > 0.0f) {
+				body = get(a_job.match.bodyPath);
+				tint = get(a_job.match.faceTintPath);
+			}
+			const Params params = Prepare(*src, a_job.params, a_job.match, img(body), img(tint), a_job.path, true);
+
+			// neck seam
+			const Seam& seam = a_job.seam;
+			std::array<float, 3> neck{ 1, 1, 1 };
+			if (std::fabs(seam.exponent) > 0.001f) {
+				float m[3]{ seam.mult[0], seam.mult[1], seam.mult[2] };
+				if (seam.autoOn && seam.pairs.size() >= 32) {
+					auto sb = get(seam.bodyPath);
+					auto sh = get(seam.headPath);
+					if (sb && sh) {
+						Params bodyP = ResolveExact(*img(sb), seam.bodyParams);
+						Params headP = params;
+						if (seam.headPath != a_job.path) {  // body texture: work out how the head will look
+							auto hb = seam.headMatch.on ? get(seam.headMatch.bodyPath) : nullptr;
+							auto ht = seam.headMatch.on ? get(seam.headMatch.faceTintPath) : nullptr;
+							headP = Prepare(*img(sh), seam.headParams, seam.headMatch, img(hb), img(ht), seam.headPath, false);
 						}
-						logger::info("Face match {}: x {:.2f} {:.2f} {:.2f}{}", a_job.path, k[0], k[1], k[2], tint ? "" : " (no tint file)");
+						auto st = get(seam.headTintPath);
+						if (auto k = AutoNeck(*img(sb), bodyP, seam.bodyTint, *img(sh), headP, img(st), seam.headTintFallback, seam.pairs)) {
+							for (int c = 0; c < 3; ++c) {
+								m[c] *= (*k)[c];
+							}
+							logger::info("Auto neck {}: head x {:.2f} {:.2f} {:.2f} ({} seam points)", a_job.path, (*k)[0], (*k)[1], (*k)[2], seam.pairs.size() / 4);
+						} else {
+							logger::info("Auto neck {}: not enough seam points with colour", a_job.path);
+						}
 					}
 				}
+				for (int c = 0; c < 3; ++c) {
+					neck[c] = std::pow(std::clamp(m[c], 0.3f, 3.0f), seam.exponent);
+				}
+				logger::info("Neck seam {}: x {:.2f} {:.2f} {:.2f}, {}", a_job.path, neck[0], neck[1], neck[2],
+					seam.uv.empty() ? (seam.fromBottom ? "bottom edge" : "top edge") : std::format("{} mesh seam points", seam.uv.size() / 2));
 			}
 
 			DirectX::ScratchImage coloured;
-			if (a_job.params.dye) {
+			if (a_job.params.copy) {
+				if (FAILED(coloured.InitializeFromImage(*src))) {
+					SetError("Out of memory for " + a_job.path);
+					return;
+				}
+			} else if (a_job.params.dye) {
 				Dye(*src, coloured, a_job.params, a_job.path);
 			} else {
 				Recolour(*src, coloured, params);
 			}
 			Detail(coloured, params.detail, params.detailSize);
-			Neck(coloured, params);
+			Neck(coloured, seam, neck);
 
 			auto mips = std::make_shared<DirectX::ScratchImage>();
 			if (FAILED(DirectX::GenerateMipMaps(*coloured.GetImage(0, 0, 0), kFilter, 0, *mips))) {
@@ -795,7 +1005,7 @@ namespace FMST::Tex
 	}
 
 	bool Request(RE::BSLightingShaderProperty* a_lsp, RE::BSShaderMaterial* a_ours, const std::string& a_path,
-		const Params& a_params, const Match& a_match, int& a_slot, bool a_faceTint)
+		const Params& a_params, const Match& a_match, int& a_slot, int a_field, const Seam& a_seam)
 	{
 		if (!EnsureInit()) {
 			return false;
@@ -806,7 +1016,7 @@ namespace FMST::Tex
 			return false;
 		}
 		// already showing exactly this? nothing to do
-		if (a_slot >= 0 && a_slot < kSlots && SameKey(g_slots[a_slot], a_path, a_params, a_match, a_faceTint)) {
+		if (a_slot >= 0 && a_slot < kSlots && SameKey(g_slots[a_slot], a_path, a_params, a_match, a_field, a_seam)) {
 			auto& cur = g_slots[a_slot];
 			if (!HasUser(cur, a_ours)) {
 				cur.users.push_back({ RE::NiPointer<RE::BSLightingShaderProperty>(a_lsp), a_ours });
@@ -819,7 +1029,7 @@ namespace FMST::Tex
 		// another part already makes this texture: share its slot
 		for (int i = 0; i < kSlots; ++i) {
 			auto& other = g_slots[i];
-			if (i == a_slot || !SameKey(other, a_path, a_params, a_match, a_faceTint)) {
+			if (i == a_slot || !SameKey(other, a_path, a_params, a_match, a_field, a_seam)) {
 				continue;
 			}
 			if (a_slot >= 0) {
@@ -854,10 +1064,11 @@ namespace FMST::Tex
 		s.used = true;
 		s.users.clear();
 		s.users.push_back({ RE::NiPointer<RE::BSLightingShaderProperty>(a_lsp), a_ours });
-		s.faceTint = a_faceTint;
+		s.field = a_field;
 		s.keyPath = a_path;
 		s.keyParams = a_params;
 		s.keyMatch = a_match;
+		s.keySeam = a_seam;
 		s.ready = false;
 		++s.generation;
 
@@ -868,11 +1079,28 @@ namespace FMST::Tex
 		job.file = std::move(file);
 		job.params = a_params;
 		job.match = a_match;
-		if (a_match.on) {
-			job.bodyFile = ReadFile(a_match.bodyPath);
-			job.tintFile = ReadFile(a_match.faceTintPath);
-			if (!job.tintFile) {
-				job.match.faceTintPath.clear();
+		job.seam = a_seam;
+		auto need = [&](std::string& a_p) {
+			if (a_p.empty() || a_p == a_path || job.files.contains(a_p)) {
+				return;
+			}
+			if (auto f = ReadFile(a_p)) {
+				job.files[a_p] = std::move(f);
+			} else {
+				a_p.clear();  // no file (the player's tint is made in game): measured without it
+			}
+		};
+		if (job.match.on) {
+			need(job.match.bodyPath);
+			need(job.match.faceTintPath);
+		}
+		if (job.seam.autoOn) {
+			need(job.seam.bodyPath);
+			need(job.seam.headPath);
+			need(job.seam.headTintPath);
+			if (job.seam.headMatch.on) {
+				need(job.seam.headMatch.bodyPath);
+				need(job.seam.headMatch.faceTintPath);
 			}
 		}
 		{
@@ -907,7 +1135,8 @@ namespace FMST::Tex
 		s.keyPath.clear();
 		s.keyParams = Params{};
 		s.keyMatch = Match{};
-		s.faceTint = false;
+		s.keySeam = Seam{};
+		s.field = kDiffuse;
 		if (s.tex && s.tex->rendererTexture) {
 			auto rt = s.tex->rendererTexture;
 			rt->texture = s.placeholderRes;
@@ -924,6 +1153,21 @@ namespace FMST::Tex
 			s.ourRes->Release();
 			s.ourRes = nullptr;
 		}
+	}
+
+	bool LooseFileExists(const std::string& a_dataPath)
+	{
+		static std::map<std::string, bool> cache;
+		if (auto it = cache.find(a_dataPath); it != cache.end()) {
+			return it->second;
+		}
+		std::error_code ec;
+		const bool ok = std::filesystem::is_regular_file(std::filesystem::path("Data") / a_dataPath, ec);
+		if (cache.size() > 4096) {
+			cache.clear();
+		}
+		cache[a_dataPath] = ok;
+		return ok;
 	}
 
 	bool IsSlotTexture(RE::NiSourceTexture* a_tex)

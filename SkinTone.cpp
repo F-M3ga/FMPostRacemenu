@@ -6,6 +6,8 @@
 #include "SafeFile.h"
 #include "Win.h"
 
+#include <sstream>
+
 namespace FMST
 {
 	namespace
@@ -92,6 +94,16 @@ namespace FMST
 			bool requested{ false };
 			Tex::Params lastParams;
 			Tex::Match lastMatch;
+
+			std::string lastSource;  // the file the recolour was made from (the original, or a skin set's)
+			Tex::Seam lastSeam;
+			bool yielded{ false };  // another mod's skin texture wins on this part ("wins over texture mods" off)
+			// skin set maps (normal, soft lighting, specular, face detail, face subsurface): Field - 2
+			static constexpr int kMaps = 5;
+			int mapSlot[kMaps]{ -1, -1, -1, -1, -1 };
+			std::string mapSource[kMaps];
+			RE::NiPointer<RE::NiSourceTexture> origMap[kMaps];
+			bool mapsCaptured{ false };
 
 			// texture mode, face only: the FaceGen tint texture (makeup), when "recolour makeup" is on
 			int tintSlot{ -1 };
@@ -322,6 +334,68 @@ namespace FMST
 		}
 
 		// puts the original texture back and frees the slot
+		// ---------------------------------------------------------------- settings
+		std::mutex g_settingsLock;
+		Settings g_settings;
+
+		Settings CurrentSettings()
+		{
+			std::lock_guard lock(g_settingsLock);
+			return g_settings;
+		}
+
+		// ---------------------------------------------------------------- skin set maps
+		RE::NiPointer<RE::NiSourceTexture>* MapField(MatBase* a_mat, int a_index)
+		{
+			const bool faceGen = a_mat->GetFeature() == Feature::kFaceGen;
+			auto fg = static_cast<RE::BSLightingShaderMaterialFacegen*>(a_mat);
+			switch (a_index + Tex::kNormal) {
+			case Tex::kNormal:
+				return &a_mat->normalTexture;
+			case Tex::kRimSoft:
+				return &a_mat->rimSoftLightingTexture;
+			case Tex::kSpecBack:
+				return &a_mat->specularBackLightingTexture;
+			case Tex::kFaceDetail:
+				return faceGen ? &fg->detailTexture : nullptr;
+			case Tex::kFaceSubsurface:
+				return faceGen ? &fg->subsurfaceTexture : nullptr;
+			default:
+				return nullptr;
+			}
+		}
+
+		// the maps of our material copy as they were, once
+		void CaptureMaps(MatBase* a_mat, Original& a_orig)
+		{
+			if (a_orig.mapsCaptured) {
+				return;
+			}
+			for (int i = 0; i < Original::kMaps; ++i) {
+				if (auto f = MapField(a_mat, i)) {
+					a_orig.origMap[i] = *f;
+				}
+			}
+			a_orig.mapsCaptured = true;
+		}
+
+		void DropMaps(MatBase* a_mat, Original& a_orig)
+		{
+			for (int i = 0; i < Original::kMaps; ++i) {
+				if (a_orig.mapSlot[i] < 0) {
+					continue;
+				}
+				if (a_mat) {
+					if (auto f = MapField(a_mat, i)) {
+						*f = a_orig.origMap[i];
+					}
+				}
+				Tex::Release(a_orig.mapSlot[i], a_orig.ours);
+				a_orig.mapSlot[i] = -1;
+				a_orig.mapSource[i].clear();
+			}
+		}
+
 		void DropFaceTint(MatBase* a_mat, Original& a_orig)
 		{
 			if (a_orig.tintSlot < 0) {
@@ -338,6 +412,7 @@ namespace FMST
 		void DropTexture(MatBase* a_mat, Original& a_orig)
 		{
 			DropFaceTint(a_mat, a_orig);
+			DropMaps(a_mat, a_orig);
 			if (a_orig.slot < 0) {
 				return;
 			}
@@ -606,6 +681,9 @@ namespace FMST
 					if (it->second.tintSlot >= 0) {
 						Tex::Release(it->second.tintSlot, it->second.ours);
 					}
+					for (int m : it->second.mapSlot) {
+						Tex::Release(m, it->second.ours);
+					}
 					it = a_originals.erase(it);
 				} else {
 					++it;
@@ -641,9 +719,313 @@ namespace FMST
 				if (orig.tintSlot >= 0) {
 					Tex::Release(orig.tintSlot, orig.ours);
 				}
+				for (int m : orig.mapSlot) {
+					Tex::Release(m, orig.ours);
+				}
 			}
 			originals.clear();
 			g_activeMode.erase(a_actor->GetFormID());
+		}
+
+		// ---------------------------------------------------------------- skin sets
+		std::mutex g_setsLock;
+		std::vector<SkinSet> g_sets;
+		bool g_setsScanned{ false };
+
+		std::vector<std::string> SplitRoots(const std::string& a_text)
+		{
+			std::vector<std::string> out;
+			std::string cur;
+			for (char c : a_text + ";") {
+				if (c == ';') {
+					while (!cur.empty() && (cur.back() == ' ' || cur.back() == '\\' || cur.back() == '/')) {
+						cur.pop_back();
+					}
+					while (!cur.empty() && cur.front() == ' ') {
+						cur.erase(0, 1);
+					}
+					if (!cur.empty()) {
+						out.push_back(cur);
+					}
+					cur.clear();
+				} else {
+					cur += c == '/' ? '\\' : c;
+				}
+			}
+			return out;
+		}
+
+		void ScanSets()
+		{
+			const auto roots = SplitRoots(CurrentSettings().skinRoots);
+			std::vector<SkinSet> sets;
+			std::set<std::string> seen;
+			const std::filesystem::path data("Data");
+			for (const auto& root : roots) {
+				std::error_code ec;
+				const auto base = data / root;
+				if (!std::filesystem::is_directory(base, ec)) {
+					continue;
+				}
+				std::filesystem::recursive_directory_iterator it(base, std::filesystem::directory_options::skip_permission_denied, ec), end;
+				for (; !ec && it != end; it.increment(ec)) {
+					if (it.depth() > 8) {
+						it.disable_recursion_pending();
+						continue;
+					}
+					if (!it->is_regular_file(ec)) {
+						continue;
+					}
+					const auto file = Lower(it->path().filename().string());
+					if (file != "femalebody_1.dds" && file != "malebody_1.dds" && file != "femalehead.dds" && file != "malehead.dds") {
+						continue;
+					}
+					const auto dir = it->path().parent_path();
+					auto id = std::filesystem::relative(dir, data, ec).string();
+					if (ec || id.empty() || !seen.insert(Lower(id)).second) {
+						continue;
+					}
+					// name: the folder under the root, plus the last folder (female, male, new, old ...)
+					const auto rel = std::filesystem::relative(dir, base, ec).string();
+					std::string name = rel;
+					if (const auto pos = Lower(rel).find("\\textures\\"); pos != std::string::npos) {
+						name = rel.substr(0, pos) + "  [" + dir.filename().string() + "]";
+					}
+					sets.push_back({ id, name });
+				}
+			}
+			std::ranges::sort(sets, [](const SkinSet& a, const SkinSet& b) { return Lower(a.name) < Lower(b.name); });
+			logger::info("Skin sets: {} found under {}", sets.size(), CurrentSettings().skinRoots);
+			std::lock_guard lock(g_setsLock);
+			g_sets = std::move(sets);
+			g_setsScanned = true;
+		}
+
+		// the set's file for an original texture ("" if the set has none)
+		std::string SetPath(const std::string& a_set, const std::string& a_orig)
+		{
+			if (a_set.empty() || a_set == "-" || a_orig.empty()) {
+				return {};
+			}
+			const auto slash = a_orig.find_last_of('\\');
+			const auto file = slash == std::string::npos ? a_orig : a_orig.substr(slash + 1);
+			if (auto p = a_set + "\\" + file; Tex::LooseFileExists(p)) {
+				return p;
+			}
+			// the set's own copy of the original path ("<set>\textures\actors\character\...")
+			if (const auto pos = Lower(a_set).find("\\textures\\"); pos != std::string::npos) {
+				if (auto p = a_set.substr(0, pos) + "\\" + a_orig; Tex::LooseFileExists(p)) {
+					return p;
+				}
+			}
+			return {};
+		}
+
+		// a follower / NPC with its own skin (its own skin armor, or textures outside the usual folders)
+		bool CustomSkinActor(RE::Actor* a_actor)
+		{
+			if (!a_actor || a_actor->IsPlayerRef()) {
+				return false;
+			}
+			auto npc = a_actor->GetActorBase();
+			auto race = a_actor->GetRace();
+			return npc && npc->skin && (!race || npc->skin != race->skin);
+		}
+
+		bool StandardTexture(const std::string& a_path)
+		{
+			return Lower(a_path).starts_with("textures\\actors\\character\\");
+		}
+
+		// ---------------------------------------------------------------- neck seam from the meshes
+		struct Vtx
+		{
+			float x, y, z, u, v;
+		};
+
+		float Half(std::uint16_t a_h)
+		{
+			const std::uint32_t sign = (a_h >> 15) & 1;
+			const std::uint32_t exp = (a_h >> 10) & 0x1F;
+			const std::uint32_t man = a_h & 0x3FF;
+			float f;
+			if (exp == 0) {
+				f = std::ldexp(static_cast<float>(man), -24);
+			} else if (exp == 31) {
+				f = 0.0f;  // inf / nan: not a real position or uv
+			} else {
+				f = std::ldexp(static_cast<float>(man | 0x400), static_cast<int>(exp) - 25);
+			}
+			return sign ? -f : f;
+		}
+
+		// positions and uvs of a skinned mesh, from the copy the game keeps in memory
+		std::vector<Vtx> ReadVerts(RE::BSGeometry* a_geom)
+		{
+			std::vector<Vtx> out;
+			if (!a_geom) {
+				return out;
+			}
+			auto& rd = a_geom->GetGeometryRuntimeData();
+			auto skin = rd.skinInstance.get();
+			auto part = skin ? skin->skinPartition.get() : nullptr;
+			if (!part || part->numPartitions == 0 || !part->partitions.data()) {
+				return out;
+			}
+			auto& p0 = part->partitions[0];
+			auto buf = p0.buffData;
+			if (!buf || !buf->rawVertexData) {
+				return out;
+			}
+			RE::BSGraphics::VertexDesc desc = p0.vertexDesc;
+			const auto flags = desc.GetFlags();
+			if (!(flags & RE::BSGraphics::Vertex::VF_UV)) {
+				return out;
+			}
+			const std::uint32_t stride = desc.GetSize();
+			const std::uint32_t count = part->vertexCount;
+			if (stride < 4 || stride > 128 || count == 0 || count > 200000) {
+				return out;
+			}
+			const std::uint32_t uvOff = desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_TEXCOORD0);
+			const bool hasPos = (flags & RE::BSGraphics::Vertex::VF_VERTEX) != 0;
+			const bool full = (flags & RE::BSGraphics::Vertex::VF_FULLPREC) != 0;
+			const std::uint32_t posOff = desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
+
+			// a FaceGen head keeps its (morphed) positions apart
+			const float* dyn = nullptr;
+			std::uint32_t dynCount = 0;
+			if (!hasPos) {
+				auto d = netimmerse_cast<RE::BSDynamicTriShape*>(a_geom);
+				if (!d) {
+					return out;
+				}
+				auto& dd = d->GetDynamicTrishapeRuntimeData();
+				dyn = static_cast<const float*>(dd.dynamicData);
+				dynCount = dd.dataSize / 16;
+				if (!dyn || dynCount < count) {
+					return out;
+				}
+			}
+			out.reserve(count);
+			const std::uint8_t* base = buf->rawVertexData;
+			for (std::uint32_t i = 0; i < count; ++i) {
+				const std::uint8_t* v = base + static_cast<std::size_t>(i) * stride;
+				Vtx o{};
+				if (hasPos) {
+					if (full) {
+						const float* f = reinterpret_cast<const float*>(v + posOff);
+						o.x = f[0], o.y = f[1], o.z = f[2];
+					} else {
+						const std::uint16_t* h = reinterpret_cast<const std::uint16_t*>(v + posOff);
+						o.x = Half(h[0]), o.y = Half(h[1]), o.z = Half(h[2]);
+					}
+				} else {
+					o.x = dyn[4 * i], o.y = dyn[4 * i + 1], o.z = dyn[4 * i + 2];
+				}
+				const std::uint16_t* uv = reinterpret_cast<const std::uint16_t*>(v + uvOff);
+				o.u = Half(uv[0]);
+				o.v = Half(uv[1]);
+				o.u -= std::floor(o.u);
+				o.v -= std::floor(o.v);
+				if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z)) {
+					continue;
+				}
+				out.push_back(o);
+			}
+			return out;
+		}
+
+		// seam points: head vertices at the bottom of the head that sit on a body vertex.
+		// head u, v, body u, v for each point
+		struct SeamCache
+		{
+			RE::BSGeometry* head{ nullptr };
+			RE::BSGeometry* body{ nullptr };
+			std::size_t headCount{ 0 };
+			std::size_t bodyCount{ 0 };
+			std::vector<float> pairs;
+		};
+		std::map<RE::FormID, SeamCache> g_seams;
+
+		std::vector<float> SeamPairs(RE::FormID a_id, RE::BSGeometry* a_head, RE::BSGeometry* a_body)
+		{
+			const auto head = ReadVerts(a_head);
+			const auto body = ReadVerts(a_body);
+			auto& cache = g_seams[a_id];
+			if (cache.head == a_head && cache.body == a_body && cache.headCount == head.size() && cache.bodyCount == body.size()) {
+				return cache.pairs;
+			}
+			cache = { a_head, a_body, head.size(), body.size(), {} };
+			if (head.size() < 50 || body.size() < 50) {
+				logger::info("Neck seam: could not read the meshes (head {} / body {} points)", head.size(), body.size());
+				return {};
+			}
+			float zmin = 1e9f, zmax = -1e9f;
+			for (auto& h : head) {
+				zmin = std::min(zmin, h.z);
+				zmax = std::max(zmax, h.z);
+			}
+			const float band = zmin + (zmax - zmin) * 0.3f;
+			std::vector<const Vtx*> bodyNear;
+			for (auto& b : body) {
+				if (b.z > zmin - 3.0f && b.z < band + 3.0f) {
+					bodyNear.push_back(&b);
+				}
+			}
+			struct Hit
+			{
+				const Vtx* h;
+				const Vtx* b;
+				float d;
+			};
+			std::vector<Hit> hits;
+			for (auto& h : head) {
+				if (h.z > band) {
+					continue;
+				}
+				const Vtx* best = nullptr;
+				float bd = 1e9f;
+				for (auto b : bodyNear) {
+					const float dx = h.x - b->x, dy = h.y - b->y, dz = h.z - b->z;
+					const float d = dx * dx + dy * dy + dz * dz;
+					if (d < bd) {
+						bd = d;
+						best = b;
+					}
+				}
+				if (best) {
+					hits.push_back({ &h, best, std::sqrt(bd) });
+				}
+			}
+			std::vector<float> pairs;
+			for (float limit : { 0.3f, 1.0f, 2.5f }) {
+				pairs.clear();
+				for (auto& x : hits) {
+					if (x.d <= limit) {
+						pairs.insert(pairs.end(), { x.h->u, x.h->v, x.b->u, x.b->v });
+					}
+				}
+				if (pairs.size() / 4 >= 12) {
+					break;
+				}
+			}
+			if (pairs.size() / 4 < 12) {
+				logger::info("Neck seam: head and body do not meet in the meshes (closest {} points)", pairs.size() / 4);
+				pairs.clear();
+			} else if (pairs.size() / 4 > 800) {  // enough to measure and blend
+				std::vector<float> thin;
+				const std::size_t step = pairs.size() / 4 / 800 + 1;
+				for (std::size_t k = 0; k < pairs.size() / 4; k += step) {
+					thin.insert(thin.end(), pairs.begin() + 4 * k, pairs.begin() + 4 * k + 4);
+				}
+				pairs = std::move(thin);
+			}
+			if (!pairs.empty()) {
+				logger::info("Neck seam: {} seam points between head and body", pairs.size() / 4);
+			}
+			cache.pairs = pairs;
+			return pairs;
 		}
 
 		void RunShader(RE::Actor* a_actor, const Values& a_values, int a_parts)
@@ -832,20 +1214,32 @@ namespace FMST
 			for (int c = 0; c < 3; ++c) {
 				faceParams.color[c] *= a_values.faceColor[c];
 			}
-			// neck seam: the bottom of the head texture fades towards these multipliers
-			{
-				const float tone = Clamp(a_values.neckTone, 0.7f, 1.3f);
-				const float warm = Clamp(a_values.neckWarmth, -1.0f, 1.0f) * 0.08f;
-				faceParams.neck[0] = tone * (1.0f + warm);
-				faceParams.neck[1] = tone;
-				faceParams.neck[2] = tone * (1.0f - warm);
-				faceParams.neckHeight = Clamp(a_values.neckHeight, 0.02f, 0.6f);
-			}
+			const Settings settings = CurrentSettings();
+			const bool customSkin = CustomSkinActor(a_actor);
+			// skin source: the file a part is recoloured from (the original, or the skin set's copy of it)
+			auto setFor = [&](bool a_head) -> std::string {
+				if (a_head && a_values.headIndependent && a_values.headSet[0]) {
+					return a_values.headSet;  // "-" = as it is
+				}
+				return a_values.skinSet;
+			};
+			auto mapSource = [&](const std::string& a_path, bool a_head) -> std::string {
+				const auto set = setFor(a_head);
+				if (set.empty() || set == "-" || a_path.empty()) {
+					return a_path;
+				}
+				if (!settings.winCustomSkins && (customSkin || !StandardTexture(a_path))) {
+					return a_path;  // custom follower skin: kept, only recoloured
+				}
+				auto p = SetPath(set, a_path);
+				return p.empty() ? a_path : p;
+			};
 
 			// the body texture the face is matched to: the main body, not hands or feet.
 			// Found first, so "Apply face" alone still matches the face to the body.
 			Tex::Match match;
 			int bestScore = -1;
+			const Skin* mainBody = nullptr;
 			for (auto& s : skins) {
 				if (!s.isBody || s.genital) {
 					continue;
@@ -869,7 +1263,8 @@ namespace FMST
 				                                                                                                1;
 				if (score > bestScore) {
 					bestScore = score;
-					match.bodyPath = path;
+					mainBody = &s;
+					match.bodyPath = mapSource(path, false);
 					match.bodyParams = bodyParams;
 					match.bodyTint[0] = tint.red;
 					match.bodyTint[1] = tint.green;
@@ -880,10 +1275,103 @@ namespace FMST
 				}
 			}
 
+			// ---- neck seam: the head (FaceGen part) and the main body meet at the neck
+			const Skin* headSkin = nullptr;
+			for (auto& s : skins) {
+				if (s.isBody || s.isHair || s.genital) {
+					continue;
+				}
+				if (!headSkin || static_cast<MatBase*>(s.lsp->material)->GetFeature() == Feature::kFaceGen) {
+					headSkin = &s;
+				}
+			}
+			// how the head should change to look like the body at the seam (manual part)
+			Tex::Seam seamBase;
+			{
+				const float tone = Clamp(a_values.neckTone, 0.7f, 1.3f);
+				const float warm = Clamp(a_values.neckWarmth, -1.0f, 1.0f) * 0.08f;
+				seamBase.mult[0] = tone * (1.0f + warm);
+				seamBase.mult[1] = tone;
+				seamBase.mult[2] = tone * (1.0f - warm);
+				seamBase.width = Clamp(a_values.neckHeight, 0.02f, 0.6f);
+			}
+			const bool autoNeck = settings.expAutoNeck && a_values.neckAuto;
+			const float share = a_values.neckHead && a_values.neckBody ? 0.5f : a_values.neckHead ? 1.0f : 0.0f;
+			std::vector<float> pairs;
+			if ((settings.expMeshSeam || autoNeck) && headSkin && mainBody && (a_values.neckHead || a_values.neckBody)) {
+				pairs = SeamPairs(a_actor->GetFormID(), headSkin->geom, mainBody->geom);
+			}
+			if (autoNeck && !pairs.empty() && bestScore >= 0) {
+				seamBase.autoOn = true;
+				seamBase.pairs = pairs;
+				seamBase.bodyPath = match.bodyPath;
+				seamBase.bodyParams = match.bodyParams;
+				std::copy_n(match.bodyTint, 3, seamBase.bodyTint);
+				// the head as the head part will be made below
+				auto hmat = static_cast<MatBase*>(headSkin->lsp->material);
+				std::string hpath, htint;
+				RE::NiColor htc = NpcTint(a_actor);
+				if (auto it = originals.find(headSkin->lsp); it != originals.end()) {
+					hpath = it->second.diffusePath;
+					htint = it->second.faceTintPath;
+					htc = it->second.tint;
+				} else {
+					hpath = DiffusePath(hmat, hmat->diffuseTexture.get());
+					htint = FaceTintPath(hmat);
+					if (auto t = TintOf(hmat)) {
+						htc = *t;
+					}
+				}
+				seamBase.headPath = mapSource(hpath, true);
+				seamBase.headParams = faceParams;
+				if (faceParams.exact) {
+					seamBase.headParams.shaderTint[0] = htc.red;
+					seamBase.headParams.shaderTint[1] = htc.green;
+					seamBase.headParams.shaderTint[2] = htc.blue;
+				}
+				if (a_values.autoMatch && !a_values.headIndependent) {
+					seamBase.headMatch = match;
+					seamBase.headMatch.on = true;
+					seamBase.headMatch.strength = a_values.matchStrength;
+					seamBase.headMatch.faceTintPath = htint;
+					std::copy_n(match.bodyTint, 3, seamBase.headMatch.faceTintFallback);
+				}
+				seamBase.headTintPath = htint;
+				std::copy_n(match.bodyTint, 3, seamBase.headTintFallback);
+			}
+			auto seamFor = [&](const Skin& a_s) -> Tex::Seam {
+				Tex::Seam seam;
+				if (&a_s == headSkin && a_values.neckHead) {
+					seam = seamBase;
+					seam.exponent = share;
+					seam.fromBottom = true;
+					if (settings.expMeshSeam) {
+						for (std::size_t k = 0; k + 3 < pairs.size(); k += 4) {
+							seam.uv.insert(seam.uv.end(), { pairs[k], pairs[k + 1] });
+						}
+					}
+				} else if (&a_s == mainBody && a_values.neckBody) {
+					seam = seamBase;
+					seam.exponent = share - 1.0f;
+					seam.fromBottom = false;
+					if (settings.expMeshSeam) {
+						for (std::size_t k = 0; k + 3 < pairs.size(); k += 4) {
+							seam.uv.insert(seam.uv.end(), { pairs[k + 2], pairs[k + 3] });
+						}
+					}
+				}
+				if (std::fabs(seam.exponent) < 0.001f) {
+					return {};
+				}
+				return seam;
+			};
+
 			int body = 0;
 			int face = 0;
 			int hair = 0;
 			int failed = 0;
+			int yielded = 0;
+			int fromSet = 0;
 			for (auto& s : skins) {
 				if (s.isHair && !HairOn(s, a_values)) {
 					RestoreOne(originals, s.lsp);  // hair off, or brows / beard stopped following
@@ -936,11 +1424,28 @@ namespace FMST
 				// recolour that one from now on
 				if (auto now = mat->diffuseTexture.get(); now && now != orig.origDiffuse.get() && !Tex::IsSlotTexture(now)) {
 					const auto path = DiffusePath(mat, now);
+					if (!settings.winTextureMods && !s.isHair) {
+						// the other mod wins: its texture stays, with the original light values, until you apply again
+						if (!orig.yielded) {
+							logger::info("Compatibility: another mod changed the skin texture of {} to {} - leaving that part to it", who, path);
+						}
+						if (orig.slot >= 0) {
+							Tex::Release(orig.slot, orig.ours);
+							orig.slot = -1;
+						}
+						DropMaps(mat, orig);
+						orig.requested = false;
+						orig.yielded = true;
+						Write(mat, orig, Values{}, false, true, who.c_str());
+						yielded++;
+						continue;
+					}
 					logger::info("Compatibility: another mod changed the skin texture of {} to {} - recolouring that one", who, path);
 					orig.origDiffuse.reset(now);
 					orig.diffusePath = path;
 					orig.requested = false;
 				}
+				orig.yielded = false;
 
 				if (orig.diffusePath.empty()) {
 					failed++;
@@ -966,7 +1471,7 @@ namespace FMST
 						faceMatch.tintRecolored = faceMatch.on;
 						faceMatch.tintParams = tintParams;
 						if (!orig.tintRequested || !(orig.lastTintParams == tintParams)) {
-							if (Tex::Request(lsp, orig.ours, orig.faceTintPath, tintParams, Tex::Match{}, orig.tintSlot, true)) {
+							if (Tex::Request(lsp, orig.ours, orig.faceTintPath, tintParams, Tex::Match{}, orig.tintSlot, Tex::kFaceTintTex)) {
 								orig.tintRequested = true;
 								orig.lastTintParams = tintParams;
 							}
@@ -983,11 +1488,45 @@ namespace FMST
 					params.shaderTint[1] = orig.tint.green;
 					params.shaderTint[2] = orig.tint.blue;
 				}
-				if (!orig.requested || !(orig.lastParams == params) || !(orig.lastMatch == faceMatch)) {
-					if (Tex::Request(lsp, orig.ours, orig.diffusePath, params, faceMatch, orig.slot)) {
+				const std::string source = s.isHair ? orig.diffusePath : mapSource(orig.diffusePath, !s.isBody);
+				const bool usesSet = source != orig.diffusePath;
+				if (usesSet) {
+					fromSet++;
+				}
+				// skin set maps (experimental): normal, soft lighting / subsurface, specular, face detail
+				CaptureMaps(mat, orig);
+				for (int i = 0; i < Original::kMaps; ++i) {
+					auto field = MapField(mat, i);
+					std::string want;
+					if (field && usesSet && settings.expFullSet && orig.origMap[i] && !orig.origMap[i]->name.empty()) {
+						want = SetPath(setFor(!s.isBody), Tex::NormalizePath(orig.origMap[i]->name.c_str()));
+					}
+					if (want == orig.mapSource[i]) {
+						continue;
+					}
+					if (want.empty()) {
+						if (field) {
+							*field = orig.origMap[i];
+						}
+						Tex::Release(orig.mapSlot[i], orig.ours);
+						orig.mapSlot[i] = -1;
+						orig.mapSource[i].clear();
+						continue;
+					}
+					Tex::Params copy;
+					copy.copy = true;
+					if (Tex::Request(lsp, orig.ours, want, copy, Tex::Match{}, orig.mapSlot[i], Tex::kNormal + i)) {
+						orig.mapSource[i] = want;
+					}
+				}
+				const Tex::Seam seam = s.isHair ? Tex::Seam{} : seamFor(s);
+				if (!orig.requested || !(orig.lastParams == params) || !(orig.lastMatch == faceMatch) || orig.lastSource != source || !(orig.lastSeam == seam)) {
+					if (Tex::Request(lsp, orig.ours, source, params, faceMatch, orig.slot, Tex::kDiffuse, seam)) {
 						orig.requested = true;
 						orig.lastParams = params;
 						orig.lastMatch = faceMatch;
+						orig.lastSource = source;
+						orig.lastSeam = seam;
 					} else {
 						failed++;
 						continue;
@@ -1000,16 +1539,22 @@ namespace FMST
 			if (body == 0 && face == 0 && hair == 0) {
 				SetStatus(std::format("{}: no texture could be changed. {}", name, Tex::LastError()));
 			} else {
-				SetStatus(std::format("{}: texture mode on {} body parts, {} face parts and {} hair parts{}{}.", name, body, face, hair,
+				SetStatus(std::format("{}: texture mode on {} body parts, {} face parts and {} hair parts{}{}{}{}.", name, body, face, hair,
 					failed > 0 ? std::format(", {} skipped", failed) : std::string{},
-					face > 0 && a_values.autoMatch && bestScore >= 0 ? ", face matched to body" : ""));
+					face > 0 && a_values.autoMatch && bestScore >= 0 ? ", face matched to body" : "",
+					fromSet > 0 ? std::format(", {} from the skin set", fromSet) : std::string{},
+					yielded > 0 ? std::format(", {} left to another mod", yielded) : std::string{}));
 			}
 		}
 
 		// a_reset: put everything back as it was
-		void Run(RE::Actor* a_actor, const Values& a_values, bool a_reset, int a_parts)
+		void Run(RE::Actor* a_actor, const Values& a_in, bool a_reset, int a_parts)
 		{
 			const auto id = a_actor->GetFormID();
+			Values a_values = a_in;
+			if (!CurrentSettings().expShaderMode) {
+				a_values.mode = kTextureMode;  // shader mode is switched off (experimental, Troubleshoot tab)
+			}
 			if (a_reset) {
 				int body = 0;
 				int face = 0;
@@ -1076,16 +1621,60 @@ namespace FMST
 
 		void LoadSettings()
 		{
+			Settings st;
 			if (auto text = SafeFile::Read(SettingsFile())) {
-				g_raceMenuTakesOver = text->find("raceMenuTakesOver=0") == std::string::npos;
+				std::istringstream in(*text);
+				std::string line;
+				while (std::getline(in, line)) {
+					if (!line.empty() && line.back() == '\r') {
+						line.pop_back();
+					}
+					const auto eq = line.find('=');
+					if (line.empty() || line[0] == ';' || eq == std::string::npos) {
+						continue;
+					}
+					const auto key = line.substr(0, eq);
+					const auto val = line.substr(eq + 1);
+					const bool on = val != "0";
+					if (key == "raceMenuTakesOver") {
+						st.raceMenuTakesOver = on;
+					} else if (key == "winTextureMods") {
+						st.winTextureMods = on;
+					} else if (key == "winCustomSkins") {
+						st.winCustomSkins = on;
+					} else if (key == "expShaderMode") {
+						st.expShaderMode = on;
+					} else if (key == "expMeshSeam") {
+						st.expMeshSeam = on;
+					} else if (key == "expAutoNeck") {
+						st.expAutoNeck = on;
+					} else if (key == "expFullSet") {
+						st.expFullSet = on;
+					} else if (key == "skinRoots") {
+						st.skinRoots = val;
+					}
+				}
 			}
-			logger::info("RaceMenu takes over the player: {}", g_raceMenuTakesOver.load() ? "yes" : "no");
+			g_raceMenuTakesOver = st.raceMenuTakesOver;
+			{
+				std::lock_guard lock(g_settingsLock);
+				g_settings = st;
+			}
+			logger::info("Settings: RaceMenu takes over {}, wins over texture mods {}, wins over custom skins {}, experimental: shader {} mesh seam {} auto neck {} full set {}, skin roots {}",
+				st.raceMenuTakesOver, st.winTextureMods, st.winCustomSkins, st.expShaderMode, st.expMeshSeam, st.expAutoNeck, st.expFullSet, st.skinRoots);
 		}
 
 		void SaveSettings()
 		{
+			const auto st = CurrentSettings();
 			std::string err;
-			const auto text = std::format("; FMPostRacemenu settings\nraceMenuTakesOver={}\n", g_raceMenuTakesOver.load() ? 1 : 0);
+			const auto text = std::format(
+				"; FMPostRacemenu settings\n"
+				"raceMenuTakesOver={}\nwinTextureMods={}\nwinCustomSkins={}\n"
+				"expShaderMode={}\nexpMeshSeam={}\nexpAutoNeck={}\nexpFullSet={}\n"
+				"; skin set folders, relative to Data, separated by ;\nskinRoots={}\n",
+				st.raceMenuTakesOver ? 1 : 0, st.winTextureMods ? 1 : 0, st.winCustomSkins ? 1 : 0,
+				st.expShaderMode ? 1 : 0, st.expMeshSeam ? 1 : 0, st.expAutoNeck ? 1 : 0, st.expFullSet ? 1 : 0, st.skinRoots);
 			if (!SafeFile::Write(SettingsFile(), text, err)) {
 				logger::warn("{}", err);
 			}
@@ -1757,10 +2346,14 @@ namespace FMST
 				if (orig.tintSlot >= 0) {
 					Tex::Release(orig.tintSlot, orig.ours);
 				}
+				for (int m : orig.mapSlot) {
+					Tex::Release(m, orig.ours);
+				}
 			}
 		}
 		g_originals.clear();
 		g_activeMode.clear();
+		g_seams.clear();
 	}
 
 	void OnPostLoad()
@@ -1872,7 +2465,46 @@ namespace FMST
 	void SetRaceMenuTakesOver(bool a_on)
 	{
 		g_raceMenuTakesOver = a_on;
+		{
+			std::lock_guard lock(g_settingsLock);
+			g_settings.raceMenuTakesOver = a_on;
+		}
 		SaveSettings();
+	}
+
+	Settings GetSettings()
+	{
+		return CurrentSettings();
+	}
+
+	void SetSettings(const Settings& a_settings)
+	{
+		bool rootsChanged;
+		{
+			std::lock_guard lock(g_settingsLock);
+			rootsChanged = g_settings.skinRoots != a_settings.skinRoots;
+			g_settings = a_settings;
+		}
+		g_raceMenuTakesOver = a_settings.raceMenuTakesOver;
+		SaveSettings();
+		if (rootsChanged) {
+			std::lock_guard lock(g_setsLock);
+			g_setsScanned = false;
+		}
+	}
+
+	std::vector<SkinSet> SkinSets(bool a_rescan)
+	{
+		bool scanned;
+		{
+			std::lock_guard lock(g_setsLock);
+			scanned = g_setsScanned;
+		}
+		if (!scanned || a_rescan) {
+			ScanSets();
+		}
+		std::lock_guard lock(g_setsLock);
+		return g_sets;
 	}
 
 	bool GetRaceMenuTakesOver()

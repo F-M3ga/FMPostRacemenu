@@ -80,6 +80,11 @@ namespace FMST::ValuesIO
 			{ "neckTone", &v.neckTone, nullptr, nullptr, 0.7f, 1.3f },
 			{ "neckWarmth", &v.neckWarmth, nullptr, nullptr, -1.0f, 1.0f },
 			{ "neckHeight", &v.neckHeight, nullptr, nullptr, 0.02f, 0.6f },
+			{ "neckHead", nullptr, &v.neckHead },
+			{ "neckBody", nullptr, &v.neckBody },
+			{ "neckAuto", nullptr, &v.neckAuto },
+			{ "skinSet", nullptr, nullptr, nullptr, 0.0f, 0.0f, v.skinSet, sizeof(v.skinSet) },
+			{ "headSet", nullptr, nullptr, nullptr, 0.0f, 0.0f, v.headSet, sizeof(v.headSet) },
 		};
 	}
 
@@ -100,6 +105,17 @@ namespace FMST::ValuesIO
 			return true;
 		}
 
+		void SetText(Field& a_f, std::string_view a_text)
+		{
+			std::string t(a_text);
+			std::erase_if(t, [](char c) { return c == '\r' || c == '\n' || c == '\0'; });
+			if (t.size() >= a_f.sLen) {
+				t.resize(a_f.sLen - 1);
+			}
+			std::memset(a_f.s, 0, a_f.sLen);
+			std::memcpy(a_f.s, t.data(), t.size());
+		}
+
 		float GetFloat(const Field& a_f)
 		{
 			if (a_f.f) {
@@ -117,7 +133,9 @@ namespace FMST::ValuesIO
 		Values v = a_values;
 		std::string out = "; FMPostRacemenu preset\n";
 		for (auto& f : Fields(v)) {
-			if (f.f) {
+			if (f.s) {
+				out += std::format("{}={}\n", f.key, std::string(f.s, strnlen(f.s, f.sLen)));
+			} else if (f.f) {
 				out += std::format("{}={:.4f}\n", f.key, *f.f);
 			} else if (f.b) {
 				out += std::format("{}={}\n", f.key, *f.b ? 1 : 0);
@@ -144,6 +162,10 @@ namespace FMST::ValuesIO
 			}
 			const auto key = line.substr(0, eq);
 			for (auto& f : fields) {
+				if (key == f.key && f.s) {
+					SetText(f, line.substr(eq + 1));
+					break;
+				}
 				if (key == f.key) {
 					try {
 						SetFloat(f, std::stof(line.substr(eq + 1)));
@@ -162,9 +184,17 @@ namespace FMST::ValuesIO
 		auto fields = Fields(v);
 		a_intfc->WriteRecordData(static_cast<std::uint16_t>(fields.size()));
 		for (auto& f : fields) {
-			const auto len = static_cast<std::uint8_t>(std::strlen(f.key));
+			// text values travel in the name ("skinSet=folder"); an older version sees an unknown name and skips it
+			std::string key = f.key;
+			if (f.s) {
+				key += "=" + std::string(f.s, strnlen(f.s, f.sLen));
+				if (key.size() > 255) {
+					key.resize(255);
+				}
+			}
+			const auto len = static_cast<std::uint8_t>(key.size());
 			a_intfc->WriteRecordData(len);
-			a_intfc->WriteRecordData(f.key, len);
+			a_intfc->WriteRecordData(key.data(), len);
 			a_intfc->WriteRecordData(GetFloat(f));
 		}
 	}
@@ -186,6 +216,14 @@ namespace FMST::ValuesIO
 			}
 			const std::string_view k(key, len);
 			for (auto& f : fields) {
+				if (f.s) {
+					const std::string_view key(f.key);
+					if (k.size() > key.size() && k.starts_with(key) && k[key.size()] == '=') {
+						SetText(f, k.substr(key.size() + 1));
+						break;
+					}
+					continue;
+				}
 				if (k == f.key) {
 					SetFloat(f, x);
 					break;
@@ -212,6 +250,8 @@ namespace FMST
 				*f.f = std::isfinite(*f.f) ? std::clamp(*f.f, f.lo, f.hi) : *defaults[n].f;
 			} else if (f.i) {
 				*f.i = std::clamp(*f.i, static_cast<int>(f.lo), static_cast<int>(f.hi));
+			} else if (f.s && f.sLen > 0) {
+				f.s[f.sLen - 1] = '\0';
 			}
 		}
 	}

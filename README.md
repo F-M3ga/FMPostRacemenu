@@ -33,6 +33,32 @@ Everything with the game's hair shader: hair, brows, beards, wigs (also SMP hair
   Found by the mesh, node or texture name ("brow", "beard", "mustache", ...).
 - **Apply hair** changes only the hair. Presets, Keep and My look include the hair.
 
+## 0.3
+
+**Skin source (skin sets).** In Skin you pick where the skin textures come from: as they are (game, BodyChange,
+other mods) or a skin set folder. Every folder with `femalebody_1.dds`, `malebody_1.dds`, `femalehead.dds` or
+`malehead.dds` under the skin folders is a set (default folders: `BodySkin`, `textures\BodyChange`,
+`textures\FMPostRacemenu\Skins`, relative to Data; change them in Troubleshoot). With MO2 a mod's
+`BodySkin\<set>\textures\actors\character\female\` folder shows up as a set. With *Head independent* the head can use
+another set. A part the set has no file for stays as it is.
+
+**Neck seam on both sides.** *Blend head* changes the neck end of the head, *Blend body* the top of the body skin;
+with both on each side goes half way.
+
+**Who wins (Troubleshoot).**
+- RaceMenu (default off): off = RaceMenu takes the player over; on = our look comes back when RaceMenu closes.
+- Texture-changing mods (default on): on = we recolour (or put the skin set back) when another mod swaps a skin
+  texture; off = that part is left to the other mod.
+- Custom follower skins (default off): off = characters with their own skin keep their textures (only recoloured);
+  on = a skin set replaces them too.
+
+**Experimental (Troubleshoot, all off by default).**
+- Shader mode.
+- Neck seam from the meshes: the blend follows the real head/body seam (read from the meshes in memory) instead of the
+  texture edge.
+- Auto neck match: measures the colour on both sides of that seam, as the skin shader draws it, and evens it out.
+- Skin sets bring their maps: normal (`_msn`), specular (`_s`), subsurface (`_sk`) and face detail maps from the set.
+
 ## Menu (0.2)
 
 Three tabs:

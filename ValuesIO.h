@@ -15,6 +15,8 @@ namespace FMST::ValuesIO
 		int* i{ nullptr };
 		float lo{ 0.0f };
 		float hi{ 0.0f };
+		char* s{ nullptr };  // text value (stored as "key=value" in the name, so older versions skip it)
+		std::size_t sLen{ 0 };
 	};
 
 	std::vector<Field> Fields(Values& a_values);

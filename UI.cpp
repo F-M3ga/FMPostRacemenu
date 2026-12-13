@@ -469,6 +469,61 @@ namespace FMST::UI
 			return changed;
 		}
 
+		// skin source dropdown. a_head: the head's own source ("" = same as the skin, "-" = as it is)
+		bool SetCombo(const char* a_label, const char* a_id, char* a_buf, std::size_t a_len, bool a_head)
+		{
+			static std::vector<SkinSet> sets;
+			static bool loaded = false;
+			if (!loaded) {
+				sets = SkinSets();
+				loaded = true;
+			}
+			const std::string cur(a_buf, strnlen(a_buf, a_len));
+			const char* asIs = "(as it is: game / BodyChange / other mods)";
+			std::string preview = cur.empty() ? (a_head ? "(same as the skin)" : asIs) : cur == "-" ? asIs : cur;
+			for (auto& set : sets) {
+				if (set.id == cur) {
+					preview = set.name;
+				}
+			}
+			bool changed = false;
+			auto put = [&](const std::string& a_value) {
+				std::memset(a_buf, 0, a_len);
+				std::memcpy(a_buf, a_value.data(), std::min(a_value.size(), a_len - 1));
+				changed = true;
+			};
+			Text("%s", a_label);
+			SetNextItemWidth(-60.0f);
+			if (BeginCombo(a_id, preview.c_str())) {
+				if (a_head && Selectable("(same as the skin)", cur.empty())) {
+					put("");
+				}
+				if (Selectable(asIs, a_head ? cur == "-" : cur.empty())) {
+					put(a_head ? "-" : "");
+				}
+				for (int i = 0; i < static_cast<int>(sets.size()); ++i) {
+					PushID(i);
+					if (Selectable(sets[i].name.c_str(), sets[i].id == cur)) {
+						put(sets[i].id);
+					}
+					if (IsItemHovered()) {
+						SetTooltip("%s", sets[i].id.c_str());
+					}
+					PopID();
+				}
+				EndCombo();
+			}
+			SameLine();
+			if (SmallButton(std::format("Scan{}", a_id).c_str())) {
+				sets = SkinSets(true);
+			}
+			Tip("Looks again for skin sets in the skin folders (Troubleshoot tab).");
+			if (sets.empty()) {
+				TextColored(kGrey, "No skin sets found. Folders are set in the Troubleshoot tab.");
+			}
+			return changed;
+		}
+
 		// ---------------------------------------------------------------- tab: Target
 		void TargetTab()
 		{
@@ -530,13 +585,24 @@ namespace FMST::UI
 			RadioButton("Hair", &g_part, 2);
 			Spacing();
 
+			const auto st = GetSettings();
+			if (!st.expShaderMode && v.mode == kShaderMode) {
+				v.mode = kTextureMode;  // shader mode is switched off in the Troubleshoot tab
+			}
 			if (g_part == 0) {
-				changed |= RadioButton("Texture", &v.mode, kTextureMode);
-				Tip("Makes a recoloured copy of the skin textures in memory. Can go fully black, keeps makeup, exact colours, "
-					"smooth / sharp and the neck seam fix. Takes a moment per change.");
-				SameLine();
-				changed |= RadioButton("Shader (experimental)", &v.mode, kShaderMode);
-				Tip("Changes the skin shader values only. Instant, but limited and the face can turn too dark.");
+				if (st.expShaderMode) {
+					changed |= RadioButton("Texture", &v.mode, kTextureMode);
+					Tip("Makes a recoloured copy of the skin textures in memory. Can go fully black, keeps makeup, exact colours, "
+						"smooth / sharp and the neck seam fix. Takes a moment per change.");
+					SameLine();
+					changed |= RadioButton("Shader (experimental)", &v.mode, kShaderMode);
+					Tip("Changes the skin shader values only. Instant, but limited and the face can turn too dark.");
+				}
+				if (v.mode == kTextureMode) {
+					changed |= SetCombo("Skin source", "##skinset", v.skinSet, sizeof(v.skinSet), false);
+					Tip("Which skin textures are recoloured: as they are now, or a skin set folder (like your BodyChange BodySkin folders). "
+						"Parts the set has no file for stay as they are.");
+				}
 
 				changed |= ColourControls(v, SkinRef(v), "Skin");
 				changed |= Slider("Opacity", "##opacity", &v.opacity, 0.0f, 1.0f, "1 = the full new colour, 0 = original.");
@@ -559,6 +625,10 @@ namespace FMST::UI
 				changed |= Checkbox("Head independent", &v.headIndependent);
 				Tip("Off: the head follows the skin, with the colour offset below. On: the head gets its own colour settings.");
 				if (v.headIndependent) {
+					if (v.mode == kTextureMode) {
+						changed |= SetCombo("Head source", "##headset", v.headSet, sizeof(v.headSet), true);
+						Tip("The head can use another skin set than the body.");
+					}
 					changed |= ColourControls(v, HeadRef(v), "Head");
 					if (v.mode == kTextureMode && CollapsingHeader("Head texture (contrast, smooth / sharp)")) {
 						changed |= TextureDetail(&v.headContrast, &v.headSaturation, &v.headDetail, &v.headDetailSize, "head");
@@ -574,12 +644,28 @@ namespace FMST::UI
 
 				if (v.mode == kTextureMode) {
 					SeparatorText("Neck seam");
-					changed |= Slider("Neck tone", "##necktone", &v.neckTone, 0.8f, 1.2f,
-						"Only the neck part of the head: below 1 darker, above 1 lighter. Fades out smoothly towards the face.");
-					changed |= Slider("Neck warmth", "##neckwarmth", &v.neckWarmth, -1.0f, 1.0f,
-						"Only the neck part of the head: below 0 cooler (less red), above 0 warmer.");
-					changed |= Slider("Blend height", "##neckheight", &v.neckHeight, 0.02f, 0.6f,
-						"How far up the head the neck fix reaches, as part of the head texture's height. Small = only the edge.");
+					changed |= Checkbox("Blend head (bottom of the neck)", &v.neckHead);
+					Tip("Changes the neck end of the head texture, fading out towards the face.");
+					SameLine();
+					changed |= Checkbox("Blend body (top of the skin)", &v.neckBody);
+					Tip("Changes the neck end of the body texture, fading out towards the shoulders. "
+						"With both on, the change is split: the head and the body each go half way.");
+					if (v.neckHead || v.neckBody) {
+						if (st.expAutoNeck) {
+							changed |= Checkbox("Auto neck match (experimental)", &v.neckAuto);
+							Tip("Measures the colours on both sides of the real seam (from the meshes) and evens them out. "
+								"The sliders below then fine-tune on top of it.");
+						}
+						changed |= Slider("Neck tone", "##necktone", &v.neckTone, 0.8f, 1.2f,
+							"The head's neck against the body: below 1 the head side gets darker (or the body side lighter), above 1 the other way.");
+						changed |= Slider("Neck warmth", "##neckwarmth", &v.neckWarmth, -1.0f, 1.0f,
+							"The head's neck against the body: below 0 cooler (less red), above 0 warmer.");
+						changed |= Slider(st.expMeshSeam ? "Blend width" : "Blend height", "##neckheight", &v.neckHeight, 0.02f, 0.6f,
+							st.expMeshSeam ? "How far from the real seam (from the meshes) the blend reaches, in texture size. Small = only the seam." :
+											 "How far from the texture edge the blend reaches, as part of the texture's height. Small = only the edge.");
+						TextColored(kGrey, st.expMeshSeam ? "Follows the real seam from the meshes." :
+															"Blends from the texture edge. For the real seam, switch on \"Neck seam from the meshes\" (Troubleshoot).");
+					}
 					if (!v.headIndependent) {
 						changed |= Checkbox("Match face to body (auto)", &v.autoMatch);
 						Tip("Measures body and face as the game draws them and evens out the whole face colour.");
@@ -652,6 +738,8 @@ namespace FMST::UI
 		}
 
 		// ---------------------------------------------------------------- tab: Troubleshoot
+		int g_setCount{ -1 };
+
 		void TroubleshootTab()
 		{
 			if (FMSkinToneLoaded()) {
@@ -672,15 +760,63 @@ namespace FMST::UI
 			}
 			TextColored(kGrey, "Log: Documents\\My Games\\Skyrim Special Edition\\SKSE\\FMPostRacemenu.log");
 
-			SeparatorText("Settings");
-			bool takeOver = GetRaceMenuTakesOver();
-			if (Checkbox("RaceMenu takes over the player", &takeOver)) {
-				SetRaceMenuTakesOver(takeOver);
+			auto st = GetSettings();
+			bool stChanged = false;
+			SeparatorText("FMPostRacemenu wins over");
+			bool winRaceMenu = !st.raceMenuTakesOver;
+			if (Checkbox("RaceMenu", &winRaceMenu)) {
+				st.raceMenuTakesOver = !winRaceMenu;
+				stChanged = true;
 			}
-			Tip("On: when RaceMenu (showracemenu) opens, the player gets the original colours back and the player's settings "
-				"here are reset to default; this mod then leaves the player alone in this save until you apply something here again.\n"
-				"Off: the player is only left alone while RaceMenu is open.\n"
+			Tip("Off (default): when RaceMenu (showracemenu) opens, the player gets the original colours back and the player's settings "
+				"here are reset; this mod then leaves the player alone in this save until you apply something here again.\n"
+				"On: the player gets this mod's look back as soon as RaceMenu closes.\n"
 				"Either way the mod never changes the player while RaceMenu is open.");
+			stChanged |= Checkbox("Texture-changing mods", &st.winTextureMods);
+			Tip("On (default): when another mod puts another skin texture on a character (skin swaps, transformations, overlays), "
+				"this mod recolours that texture, or puts the chosen skin set back.\n"
+				"Off: that part is left to the other mod until you apply again.");
+			stChanged |= Checkbox("Custom follower skins", &st.winCustomSkins);
+			Tip("Off (default): followers and NPCs with their own skin (their own skin armor, or textures outside actors\\character) "
+				"keep their own textures; they are only recoloured.\nOn: a chosen skin set replaces their textures too.");
+
+			SeparatorText("Experimental");
+			stChanged |= Checkbox("Shader mode", &st.expShaderMode);
+			Tip("Shows the shader mode choice for skin and head. Instant, but limited, and the face can turn too dark.");
+			stChanged |= Checkbox("Neck seam from the meshes", &st.expMeshSeam);
+			Tip("The neck blend follows the real seam between head and body (read from the meshes) instead of the texture edge.");
+			stChanged |= Checkbox("Auto neck match", &st.expAutoNeck);
+			Tip("Shows \"Auto neck match\" in the Head settings: measures both sides of the real seam and evens them out.");
+			stChanged |= Checkbox("Skin sets bring their maps", &st.expFullSet);
+			Tip("A skin set also replaces the normal (_msn), specular (_s) and subsurface (_sk) maps and the face detail map, "
+				"when the set has them. Each map uses a texture slot.");
+
+			SeparatorText("Skin set folders");
+			static char roots[512]{};
+			static bool rootsLoaded = false;
+			if (!rootsLoaded) {
+				std::snprintf(roots, sizeof(roots), "%s", st.skinRoots.c_str());
+				rootsLoaded = true;
+			}
+			SetNextItemWidth(-60.0f);
+			InputText("##roots", roots, sizeof(roots));
+			Tip("Folders (relative to Data, separated by ;) searched for skin sets: every folder with femalebody_1.dds, malebody_1.dds, "
+				"femalehead.dds or malehead.dds is a set. With MO2, a mod's BodySkin folder is Data\\BodySkin.");
+			SameLine();
+			if (SmallButton("Save##roots")) {
+				st.skinRoots = roots;
+				stChanged = true;
+			}
+			if (SmallButton("Scan for skin sets")) {
+				g_setCount = static_cast<int>(SkinSets(true).size());
+			}
+			if (g_setCount >= 0) {
+				SameLine();
+				TextColored(kGrey, "%d skin sets found", g_setCount);
+			}
+			if (stChanged) {
+				SetSettings(st);
+			}
 			bool autoRefresh = GetAutoRefresh();
 			if (Checkbox("Auto refresh skins", &autoRefresh)) {
 				SetAutoRefresh(autoRefresh);
