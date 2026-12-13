@@ -5,6 +5,7 @@
 #include <DirectXTex.h>
 
 #include <array>
+#include <fstream>
 #include <condition_variable>
 #include <list>
 #include <thread>
@@ -494,9 +495,10 @@ namespace FMST::Tex
 			}
 		};
 
-		void Neck(DirectX::ScratchImage& a_img, const Seam& a_s, const std::array<float, 3>& a_mult)
+		void Neck(DirectX::ScratchImage& a_img, const Seam& a_s, const std::array<float, 3>& a_mult, float a_sat)
 		{
-			if (std::fabs(a_mult[0] - 1.0f) < 0.001f && std::fabs(a_mult[1] - 1.0f) < 0.001f && std::fabs(a_mult[2] - 1.0f) < 0.001f) {
+			if (std::fabs(a_mult[0] - 1.0f) < 0.001f && std::fabs(a_mult[1] - 1.0f) < 0.001f && std::fabs(a_mult[2] - 1.0f) < 0.001f &&
+				std::fabs(a_sat - 1.0f) < 0.001f) {
 				return;
 			}
 			const SeamField field(a_s);
@@ -511,9 +513,14 @@ namespace FMST::Tex
 					if (t <= 0.0f) {
 						continue;
 					}
+					float v[3];
 					for (int c = 0; c < 3; ++c) {
-						const float m = 1.0f + (a_mult[c] - 1.0f) * t;
-						p[c] = static_cast<std::uint8_t>(std::clamp(p[c] * m, 0.0f, 255.0f) + 0.5f);
+						v[c] = p[c] * (1.0f + (a_mult[c] - 1.0f) * t);
+					}
+					const float sat = 1.0f + (a_sat - 1.0f) * t;
+					const float l = 0.299f * v[0] + 0.587f * v[1] + 0.114f * v[2];
+					for (int c = 0; c < 3; ++c) {
+						p[c] = static_cast<std::uint8_t>(std::clamp(l + (v[c] - l) * sat, 0.0f, 255.0f) + 0.5f);
 					}
 				}
 			}
@@ -845,7 +852,9 @@ namespace FMST::Tex
 			// neck seam
 			const Seam& seam = a_job.seam;
 			std::array<float, 3> neck{ 1, 1, 1 };
+			float neckSat = 1.0f;
 			if (std::fabs(seam.exponent) > 0.001f) {
+				neckSat = std::pow(std::clamp(seam.saturation, 0.3f, 3.0f), seam.exponent);
 				float m[3]{ seam.mult[0], seam.mult[1], seam.mult[2] };
 				if (seam.autoOn && seam.pairs.size() >= 32) {
 					auto sb = get(seam.bodyPath);
@@ -888,7 +897,7 @@ namespace FMST::Tex
 				Recolour(*src, coloured, params);
 			}
 			Detail(coloured, params.detail, params.detailSize);
-			Neck(coloured, seam, neck);
+			Neck(coloured, seam, neck, neckSat);
 
 			auto mips = std::make_shared<DirectX::ScratchImage>();
 			if (FAILED(DirectX::GenerateMipMaps(*coloured.GetImage(0, 0, 0), kFilter, 0, *mips))) {
@@ -934,6 +943,24 @@ namespace FMST::Tex
 			}
 			if (auto it = g_files.find(a_path); it != g_files.end()) {
 				return it->second;
+			}
+			if (a_path.size() > 2 && a_path[1] == ':') {
+				// a full path (a head texture the user typed in): read it straight from disk
+				std::ifstream in(std::filesystem::path(a_path), std::ios::binary | std::ios::ate);
+				if (!in) {
+					return nullptr;
+				}
+				const auto size = static_cast<std::size_t>(in.tellg());
+				if (size < 128 || size > 512u * 1024u * 1024u) {
+					return nullptr;
+				}
+				auto data = std::make_shared<std::vector<std::uint8_t>>(size);
+				in.seekg(0);
+				if (!in.read(reinterpret_cast<char*>(data->data()), static_cast<std::streamsize>(size))) {
+					return nullptr;
+				}
+				g_files[a_path] = data;
+				return data;
 			}
 			RE::BSResourceNiBinaryStream stream(a_path);
 			if (!stream.good() || !stream.stream.get()) {

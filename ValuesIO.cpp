@@ -85,6 +85,13 @@ namespace FMST::ValuesIO
 			{ "neckAuto", nullptr, &v.neckAuto },
 			{ "skinSet", nullptr, nullptr, nullptr, 0.0f, 0.0f, v.skinSet, sizeof(v.skinSet) },
 			{ "headSet", nullptr, nullptr, nullptr, 0.0f, 0.0f, v.headSet, sizeof(v.headSet) },
+			{ "seamScope", nullptr, nullptr, &v.seamScope, 0.0f, 1.0f },
+			{ "seamColorR", &v.seamColor[0], nullptr, nullptr, 0.7f, 1.4f },
+			{ "seamColorG", &v.seamColor[1], nullptr, nullptr, 0.7f, 1.4f },
+			{ "seamColorB", &v.seamColor[2], nullptr, nullptr, 0.7f, 1.4f },
+			{ "seamSaturation", &v.seamSaturation, nullptr, nullptr, 0.7f, 1.3f },
+			{ "seamStrength", &v.seamStrength, nullptr, nullptr, 0.0f, 1.0f },
+			{ "headFile", nullptr, nullptr, nullptr, 0.0f, 0.0f, v.headFile, sizeof(v.headFile) },
 		};
 	}
 

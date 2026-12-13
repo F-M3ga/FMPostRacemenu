@@ -108,6 +108,13 @@ namespace FMST
 		bool neckAuto{ false };   // experimental: measure both sides of the seam and match them
 		char skinSet[160]{};      // skin source: a skin set folder (relative to Data); empty = as it is
 		char headSet[160]{};      // head source when the head is independent: empty = same as the skin, "-" = as it is
+
+		// 0.4: neck seam tab
+		int seamScope{ 0 };                   // 0 = the whole head, 1 = only the neck zone (blend)
+		float seamColor[3]{ 1.0f, 1.0f, 1.0f };  // head against the body, per channel (neckTone = brightness)
+		float seamSaturation{ 1.0f };
+		float seamStrength{ 1.0f };           // 0 = no seam change, 1 = full
+		char headFile[260]{};                 // head texture chosen by path (Data relative, or a full path); wins over sets
 	};
 
 	// mod-wide settings (Data\SKSE\Plugins\FMPostRacemenu\Settings.ini)

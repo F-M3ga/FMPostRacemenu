@@ -74,6 +74,7 @@ namespace FMST::Tex
 		float exponent{ 0.0f };
 		float mult[3]{ 1.0f, 1.0f, 1.0f };  // manual part of the correction
 		float width{ 0.15f };               // how far the blend reaches (texture size = 1)
+		float saturation{ 1.0f };           // saturation change at the seam (same split as mult)
 		bool fromBottom{ true };            // no mesh seam: blend from the bottom edge (head) or the top edge (body)
 		std::vector<float> uv;              // seam points in this texture (u, v, u, v ...), from the meshes
 

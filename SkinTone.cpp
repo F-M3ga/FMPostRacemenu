@@ -781,12 +781,17 @@ namespace FMST
 						continue;
 					}
 					const auto dir = it->path().parent_path();
-					auto id = std::filesystem::relative(dir, data, ec).string();
-					if (ec || id.empty() || !seen.insert(Lower(id)).second) {
+					// id = root + the part under it (a mod manager's virtual file system can report the real
+					// folder, so the path is not taken relative to Data)
+					const auto rel = dir.lexically_relative(base).string();
+					if (rel.empty() || rel.starts_with("..")) {
+						continue;
+					}
+					auto id = root + "\\" + rel;
+					if (!seen.insert(Lower(id)).second) {
 						continue;
 					}
 					// name: the folder under the root, plus the last folder (female, male, new, old ...)
-					const auto rel = std::filesystem::relative(dir, base, ec).string();
 					std::string name = rel;
 					if (const auto pos = Lower(rel).find("\\textures\\"); pos != std::string::npos) {
 						name = rel.substr(0, pos) + "  [" + dir.filename().string() + "]";
@@ -834,7 +839,19 @@ namespace FMST
 
 		bool StandardTexture(const std::string& a_path)
 		{
-			return Lower(a_path).starts_with("textures\\actors\\character\\");
+			const auto p = Lower(a_path);
+			// Body Change NG makes its own head per skin in its cache: a normal head, not a custom follower skin
+			return p.starts_with("textures\\actors\\character\\") || p.find("\\bodychangeng\\cache\\") != std::string::npos;
+		}
+
+		// the head's colour texture (not makeup, detail or the like)
+		bool IsHeadTexture(const std::string& a_path)
+		{
+			const auto p = Lower(a_path);
+			const auto slash = p.find_last_of('\\');
+			const auto file = slash == std::string::npos ? p : p.substr(slash + 1);
+			return file.find("head") != std::string::npos && file.find("detail") == std::string::npos && file.find("_msn") == std::string::npos &&
+			       file.find("_n.") == std::string::npos && file.find("_s.") == std::string::npos && file.find("_sk.") == std::string::npos;
 		}
 
 		// ---------------------------------------------------------------- neck seam from the meshes
@@ -1224,6 +1241,9 @@ namespace FMST
 				return a_values.skinSet;
 			};
 			auto mapSource = [&](const std::string& a_path, bool a_head) -> std::string {
+				if (a_head && a_values.headFile[0] && a_path.empty() == false && IsHeadTexture(a_path)) {
+					return a_values.headFile;  // the head texture the user picked by path
+				}
 				const auto set = setFor(a_head);
 				if (set.empty() || set == "-" || a_path.empty()) {
 					return a_path;
@@ -1287,18 +1307,34 @@ namespace FMST
 			}
 			// how the head should change to look like the body at the seam (manual part)
 			Tex::Seam seamBase;
+			float seamMult[3];
+			float seamSat;
 			{
 				const float tone = Clamp(a_values.neckTone, 0.7f, 1.3f);
 				const float warm = Clamp(a_values.neckWarmth, -1.0f, 1.0f) * 0.08f;
-				seamBase.mult[0] = tone * (1.0f + warm);
-				seamBase.mult[1] = tone;
-				seamBase.mult[2] = tone * (1.0f - warm);
+				const float strength = Clamp(a_values.seamStrength, 0.0f, 1.0f);
+				const float w[3]{ 1.0f + warm, 1.0f, 1.0f - warm };
+				for (int c = 0; c < 3; ++c) {
+					const float m = tone * w[c] * Clamp(a_values.seamColor[c], 0.7f, 1.4f);
+					seamMult[c] = 1.0f + (m - 1.0f) * strength;
+				}
+				seamSat = 1.0f + (Clamp(a_values.seamSaturation, 0.7f, 1.3f) - 1.0f) * strength;
+				std::copy_n(seamMult, 3, seamBase.mult);
+				seamBase.saturation = seamSat;
 				seamBase.width = Clamp(a_values.neckHeight, 0.02f, 0.6f);
 			}
-			const bool autoNeck = settings.expAutoNeck && a_values.neckAuto;
+			const bool wholeHead = a_values.seamScope == 0;
+			if (wholeHead) {
+				// whole head: a plain colour change of the head texture
+				for (int c = 0; c < 3; ++c) {
+					faceParams.color[c] *= seamMult[c];
+				}
+				faceParams.saturation *= seamSat;
+			}
+			const bool autoNeck = settings.expAutoNeck && a_values.neckAuto && !wholeHead;
 			const float share = a_values.neckHead && a_values.neckBody ? 0.5f : a_values.neckHead ? 1.0f : 0.0f;
 			std::vector<float> pairs;
-			if ((settings.expMeshSeam || autoNeck) && headSkin && mainBody && (a_values.neckHead || a_values.neckBody)) {
+			if (!wholeHead && (settings.expMeshSeam || autoNeck) && headSkin && mainBody && (a_values.neckHead || a_values.neckBody)) {
 				pairs = SeamPairs(a_actor->GetFormID(), headSkin->geom, mainBody->geom);
 			}
 			if (autoNeck && !pairs.empty() && bestScore >= 0) {
@@ -1341,6 +1377,9 @@ namespace FMST
 			}
 			auto seamFor = [&](const Skin& a_s) -> Tex::Seam {
 				Tex::Seam seam;
+				if (wholeHead) {
+					return seam;
+				}
 				if (&a_s == headSkin && a_values.neckHead) {
 					seam = seamBase;
 					seam.exponent = share;

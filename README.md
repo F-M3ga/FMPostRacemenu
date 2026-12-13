@@ -33,6 +33,27 @@ Everything with the game's hair shader: hair, brows, beards, wigs (also SMP hair
   Found by the mesh, node or texture name ("brow", "beard", "mustache", ...).
 - **Apply hair** changes only the hair. Presets, Keep and My look include the hair.
 
+## 0.4
+
+**Neck seam tab.** Its own tab next to PostPreset (texture mode):
+- *Where*: the whole head (always visible) or only the neck zone (blend, head side / body side).
+- *Head against the body*: red, green, blue, brightness, saturation and strength, with - / + buttons in 0.5 % steps.
+- *Advanced auto (what you see on screen)*: **Pick neck** and **Pick body** hide the menu; click on the neck just above
+  the seam and on the body just below it. The mod reads those spots of the final image (after the game's and Open
+  Shaders' post-processing, before menus are drawn) and shows both colours and the difference. **Match** nudges the
+  head step by step, reading the screen again after each step, until the difference is under 1 % (max 12 steps).
+  Hold still while matching (Photo Mode helps) and pick two spots close together in the same light.
+
+**Head.**
+- **Same as the skin**: copies the skin's current colour settings and skin set to the head (Head independent on).
+- **Original head**: the head's own texture and colour, as without this mod.
+- **Head texture file**: pick the head's colour texture by path (relative to Data, or a full path such as
+  `S:\...\femalehead.dds`). It wins over the head source and over Body Change NG's own head.
+
+**Body Change NG.** Its generated heads (`textures\BodyChangeNG\Cache\skin-face\...\femalehead.dds`) now count as
+normal heads, so a skin set can also replace the head. Skin set ids are now `root\folder` (they could show up as
+`..\..\..\MO2portable\...` with MO2); pick the set again once.
+
 ## 0.3
 
 **Skin source (skin sets).** In Skin you pick where the skin textures come from: as they are (game, BodyChange,

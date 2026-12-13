@@ -4,6 +4,7 @@
 #include "TextureMode.h"
 #include "Assign.h"
 #include "Palette.h"
+#include "ScreenProbe.h"
 
 #include "SKSEMenuFramework.h"
 
@@ -524,6 +525,412 @@ namespace FMST::UI
 			return changed;
 		}
 
+		// head texture by path
+		char g_headFileEdit[260]{};
+		RE::FormID g_headFileFor{ 0 };
+
+		bool HeadFileRow(Values& a_v)
+		{
+			const auto target = GetTarget();
+			if (g_headFileFor != target.id) {
+				std::snprintf(g_headFileEdit, sizeof(g_headFileEdit), "%s", a_v.headFile);
+				g_headFileFor = target.id;
+			}
+			bool changed = false;
+			Text("Head texture file");
+			SetNextItemWidth(-130.0f);
+			InputText("##headfile", g_headFileEdit, sizeof(g_headFileEdit));
+			Tip("Optional: the head's colour texture by path. Relative to Data (textures\\actors\\character\\female\\femalehead.dds) "
+				"or a full path (S:\\...\\femalehead.dds). It wins over the head source and Body Change NG's head. Empty = not used.");
+			SameLine();
+			if (SmallButton("Use##headfile")) {
+				std::string p = g_headFileEdit;
+				while (!p.empty() && (p.back() == ' ' || p.back() == '"')) {
+					p.pop_back();
+				}
+				while (!p.empty() && (p.front() == ' ' || p.front() == '"')) {
+					p.erase(0, 1);
+				}
+				std::ranges::replace(p, '/', '\\');
+				std::snprintf(a_v.headFile, sizeof(a_v.headFile), "%s", p.c_str());
+				std::snprintf(g_headFileEdit, sizeof(g_headFileEdit), "%s", p.c_str());
+				changed = true;
+			}
+			SameLine();
+			if (SmallButton("Clear##headfile")) {
+				a_v.headFile[0] = '\0';
+				g_headFileEdit[0] = '\0';
+				changed = true;
+			}
+			if (a_v.headFile[0]) {
+				const std::string f = a_v.headFile;
+				const bool full = f.size() > 2 && f[1] == ':';
+				std::error_code ec;
+				const bool found = full ? std::filesystem::is_regular_file(f, ec) : Tex::LooseFileExists(f);
+				TextColored(found ? kGreen : kWarn, found ? "Head texture found." :
+				                                    "Not found as a loose file (it can still be in a BSA archive).");
+			}
+			return changed;
+		}
+
+		// ---------------------------------------------------------------- neck seam tab
+		// fine slider with - / + buttons (0.5 % steps)
+		bool Fine(const char* a_label, const char* a_id, float* a_v, float a_lo, float a_hi, const char* a_tip, float a_step = 0.005f)
+		{
+			bool changed = false;
+			Text("%s", a_label);
+			PushID(a_id);
+			if (SmallButton("-")) {
+				*a_v = std::max(a_lo, *a_v - a_step);
+				changed = true;
+			}
+			SameLine();
+			SetNextItemWidth(-60.0f);
+			changed |= SliderFloat("##v", a_v, a_lo, a_hi, "%.3f");
+			SameLine();
+			if (SmallButton("+")) {
+				*a_v = std::min(a_hi, *a_v + a_step);
+				changed = true;
+			}
+			SameLine();
+			if (SmallButton("1")) {
+				*a_v = std::clamp(1.0f, a_lo, a_hi);
+				changed = true;
+			}
+			PopID();
+			Tip(a_tip);
+			return changed;
+		}
+
+		// screen picker: 0 = neck (head side), 1 = body
+		struct Point
+		{
+			bool set{ false };
+			float x{ 0 }, y{ 0 };
+		};
+		Point g_points[2];
+		int g_picking{ -1 };
+		SKSEMenuFramework::Model::WindowInterface* g_pickWindow{ nullptr };
+		float g_seen[2][3]{};
+		bool g_haveSeen[2]{};
+		std::uint64_t g_requestFrame{ 0 };
+		std::uint64_t g_tick{ 0 };
+		std::string g_matchMessage;
+
+		struct MatchRun
+		{
+			bool active{ false };
+			int step{ 0 };
+			int phase{ 0 };  // 0 measure, 1 wait for the new texture
+			bool requested{ false };
+			int wait{ 0 };
+			RE::FormID id{ 0 };
+		};
+		MatchRun g_match;
+		constexpr int kMaxSteps = 12;
+
+		void Measure()
+		{
+			for (int i = 0; i < 2; ++i) {
+				if (g_points[i].set) {
+					Probe::Request(i, g_points[i].x, g_points[i].y);
+				}
+			}
+			g_requestFrame = g_tick;
+		}
+
+		// both spots read since the last request?
+		bool Measured()
+		{
+			for (int i = 0; i < 2; ++i) {
+				std::uint64_t f = 0;
+				float rgb[3];
+				if (!Probe::Result(i, rgb, &f) || f == 0) {
+					return false;
+				}
+			}
+			return !Probe::Pending();
+		}
+
+		void ReadSeen()
+		{
+			for (int i = 0; i < 2; ++i) {
+				g_haveSeen[i] = Probe::Result(i, g_seen[i]);
+			}
+		}
+
+		float Diff()
+		{
+			float d = 0;
+			for (int c = 0; c < 3; ++c) {
+				const float a = std::max(g_seen[0][c], 0.002f);
+				d = std::max(d, std::fabs(g_seen[1][c] / a - 1.0f));
+			}
+			return d;
+		}
+
+		void StartPick(int a_which)
+		{
+			if (!g_pickWindow) {
+				g_matchMessage = "The picker window is not available (SKSE Menu Framework too old?).";
+				return;
+			}
+			g_picking = a_which;
+			g_match.active = false;
+			if (auto main = SKSEMenuFramework::GetMainWindow()) {
+				main->IsOpen = false;
+			}
+			g_pickWindow->IsOpen = true;
+		}
+
+		void EndPick()
+		{
+			g_picking = -1;
+			if (g_pickWindow) {
+				g_pickWindow->IsOpen = false;
+			}
+			if (auto main = SKSEMenuFramework::GetMainWindow()) {
+				main->IsOpen = true;
+			}
+		}
+
+		void __stdcall RenderPick()
+		{
+			auto io = GetIO();
+			Probe::Tick(io->DisplaySize.x, io->DisplaySize.y);
+			if (g_picking < 0) {
+				EndPick();
+				return;
+			}
+			SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+			SetNextWindowSize(io->DisplaySize, ImGuiCond_Always);
+			SetNextWindowBgAlpha(0.0f);
+			Begin("##fmprpick", nullptr,
+				ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
+			TextColored(kWarn, g_picking == 0 ? "Click on the NECK, just ABOVE the seam (head side)." :
+			                                    "Click on the BODY, just BELOW the seam.");
+			TextColored(kGrey, "Right click or Esc cancels. Pick two spots close together, in the same light.");
+			const auto m = GetMousePos();
+			if (auto dl = GetForegroundDrawList()) {
+				ImDrawListManager::AddCircle(dl, m, 9.0f, 0xFF00FFFF, 24, 2.0f);
+				ImDrawListManager::AddCircle(dl, m, 2.0f, 0xFF00FFFF, 8, 2.0f);
+				for (int i = 0; i < 2; ++i) {
+					if (g_points[i].set) {
+						ImDrawListManager::AddCircle(dl, ImVec2(g_points[i].x, g_points[i].y), 6.0f, i == 0 ? 0xFF4080FF : 0xFF40FF40, 16, 2.0f);
+					}
+				}
+			}
+			if (IsMouseClicked(0)) {
+				g_points[g_picking] = { true, m.x, m.y };
+				Probe::Request(g_picking, m.x, m.y);
+				g_haveSeen[g_picking] = false;
+				g_matchMessage.clear();
+				EndPick();
+			} else if (IsMouseClicked(1) || IsKeyPressed(ImGuiKey_Escape, false)) {
+				EndPick();
+			}
+			End();
+		}
+
+		// one step of the closed loop: measure what the player sees, nudge the head, wait, again
+		void MatchTick()
+		{
+			if (!g_match.active) {
+				return;
+			}
+			const auto target = GetTarget();
+			if (target.id != g_match.id) {
+				g_match.active = false;
+				g_matchMessage = "Stopped: another character was selected.";
+				return;
+			}
+			if (g_match.phase == 1) {
+				if (++g_match.wait >= 10 && Tex::Pending() == 0) {
+					g_match.phase = 0;
+					g_match.requested = false;
+				}
+				return;
+			}
+			if (!g_match.requested) {
+				Measure();
+				g_match.requested = true;
+				return;
+			}
+			if (Probe::Pending()) {
+				return;
+			}
+			if (!Probe::LastError().empty()) {
+				g_match.active = false;
+				g_matchMessage = "Stopped: " + Probe::LastError();
+				return;
+			}
+			ReadSeen();
+			if (!g_haveSeen[0] || !g_haveSeen[1]) {
+				g_match.active = false;
+				g_matchMessage = "Stopped: the screen could not be read.";
+				return;
+			}
+			const float diff = Diff();
+			if (diff < 0.01f) {
+				g_match.active = false;
+				g_matchMessage = std::format("Matched in {} step(s): difference {:.1f} %.", g_match.step, diff * 100.0f);
+				return;
+			}
+			if (g_match.step >= kMaxSteps) {
+				g_match.active = false;
+				g_matchMessage = std::format("Stopped after {} steps: difference still {:.1f} %. Check that both spots are in the same light.", g_match.step, diff * 100.0f);
+				return;
+			}
+			auto v = GetValues(target.id);
+			bool limited = false;
+			for (int c = 0; c < 3; ++c) {
+				const float r = std::clamp(g_seen[1][c] / std::max(g_seen[0][c], 0.002f), 0.85f, 1.18f);
+				const float next = v.seamColor[c] * std::pow(r, 0.85f);
+				v.seamColor[c] = std::clamp(next, 0.7f, 1.4f);
+				limited |= next != v.seamColor[c];
+			}
+			v.seamStrength = 1.0f;
+			SetValues(target.id, v);
+			Apply(kAllParts);
+			g_match.step++;
+			g_match.phase = 1;
+			g_match.wait = 0;
+			g_matchMessage = std::format("Step {}: difference {:.1f} %{}", g_match.step, diff * 100.0f, limited ? " (at the limit)" : "");
+		}
+
+		void Swatch(const char* a_id, const float a_rgb[3])
+		{
+			ColorButton(a_id, ImVec4(a_rgb[0], a_rgb[1], a_rgb[2], 1.0f), ImGuiColorEditFlags_NoTooltip, ImVec2(46.0f, 22.0f));
+		}
+
+		void NeckSeamTab()
+		{
+			const auto target = GetTarget();
+			if (target.id == 0) {
+				TextColored(kGrey, "Pick the player or an NPC in the Target tab first.");
+				return;
+			}
+			auto v = GetValues(target.id);
+			if (v.mode != kTextureMode) {
+				TextColored(kWarn, "The neck seam tools need texture mode (PostPreset > Skin).");
+				return;
+			}
+			const auto st = GetSettings();
+			Text("Character: %s", target.name.c_str());
+			bool changed = false;
+
+			SeparatorText("Where");
+			changed |= RadioButton("Whole head", &v.seamScope, 0);
+			Tip("The colour change goes over the whole head. Always visible; the simplest way to match the head to the body.");
+			SameLine();
+			changed |= RadioButton("Only the neck zone", &v.seamScope, 1);
+			Tip("Only near the seam, fading out. Use the blend settings below.");
+			if (v.seamScope == 1) {
+				changed |= Checkbox("Head side", &v.neckHead);
+				SameLine();
+				changed |= Checkbox("Body side", &v.neckBody);
+				Tip("With both on, the head and the body each go half way.");
+				changed |= Slider(st.expMeshSeam ? "Blend width" : "Blend height", "##neckheight", &v.neckHeight, 0.02f, 0.6f,
+					st.expMeshSeam ? "How far from the real seam (from the meshes) the blend reaches, in texture size." :
+									 "How far from the texture edge the blend reaches, as part of the texture's height.");
+				TextColored(kGrey, st.expMeshSeam ? "Follows the real seam from the meshes." :
+				                                    "Blends from the texture edge. For the real seam: Troubleshoot > Neck seam from the meshes.");
+				if (st.expAutoNeck) {
+					changed |= Checkbox("Texture auto neck (experimental)", &v.neckAuto);
+					Tip("The older automatic match that measures in the textures (not on screen).");
+				}
+			}
+
+			SeparatorText("Head against the body");
+			changed |= Fine("Red", "##sr", &v.seamColor[0], 0.7f, 1.4f, "The head's red against the body. - / + = 0.5 %.");
+			changed |= Fine("Green", "##sg", &v.seamColor[1], 0.7f, 1.4f, "The head's green against the body.");
+			changed |= Fine("Blue", "##sb", &v.seamColor[2], 0.7f, 1.4f, "The head's blue against the body.");
+			changed |= Fine("Brightness", "##stone", &v.neckTone, 0.8f, 1.2f, "The head lighter or darker against the body.");
+			changed |= Fine("Saturation", "##ssat", &v.seamSaturation, 0.7f, 1.3f, "The head more or less colourful against the body.");
+			changed |= Fine("Strength", "##sstr", &v.seamStrength, 0.0f, 1.0f, "How much of the changes above is used: 0 = none, 1 = all.");
+			if (std::fabs(v.neckWarmth) > 0.001f) {
+				changed |= Fine("Warmth (old)", "##swarm", &v.neckWarmth, -1.0f, 1.0f, "From 0.3; set it to 0 and use red / blue instead.", 0.02f);
+			}
+
+			SeparatorText("Advanced auto (what you see on screen)");
+			TextColored(kGrey, "Hold still (Photo Mode helps). Pick a spot just above and just below the seam, close together, in the same light.");
+			if (Button(g_points[0].set ? "Pick neck again" : "Pick neck")) {
+				StartPick(0);
+			}
+			SameLine();
+			if (Button(g_points[1].set ? "Pick body again" : "Pick body")) {
+				StartPick(1);
+			}
+			SameLine();
+			BeginDisabled(!g_points[0].set || !g_points[1].set || g_match.active);
+			if (Button("Measure")) {
+				Measure();
+				g_matchMessage.clear();
+			}
+			SameLine();
+			if (Button("Match")) {
+				g_match = MatchRun{ true, 0, 0, false, 0, target.id };
+				g_matchMessage = "Matching...";
+			}
+			EndDisabled();
+			if (g_match.active) {
+				SameLine();
+				if (Button("Stop")) {
+					g_match.active = false;
+					g_matchMessage = "Stopped.";
+				}
+			}
+			if (!g_match.active && Measured()) {
+				ReadSeen();
+			}
+			if (g_haveSeen[0] || g_haveSeen[1]) {
+				if (g_haveSeen[0]) {
+					Swatch("##seen0", g_seen[0]);
+					SameLine();
+					Text("neck %3.0f %3.0f %3.0f", g_seen[0][0] * 255, g_seen[0][1] * 255, g_seen[0][2] * 255);
+				}
+				if (g_haveSeen[1]) {
+					Swatch("##seen1", g_seen[1]);
+					SameLine();
+					Text("body %3.0f %3.0f %3.0f", g_seen[1][0] * 255, g_seen[1][1] * 255, g_seen[1][2] * 255);
+				}
+				if (g_haveSeen[0] && g_haveSeen[1]) {
+					const float d = Diff();
+					TextColored(d < 0.015f ? kGreen : kWarn, "Difference: %.1f %%", d * 100.0f);
+				}
+			}
+			if (!g_matchMessage.empty()) {
+				TextWrapped("%s", g_matchMessage.c_str());
+			}
+			if (const auto err = Probe::LastError(); !err.empty()) {
+				TextColored(kWarn, "%s", err.c_str());
+			}
+
+			if (changed) {
+				SetValues(target.id, v);
+				if (g_live) {
+					Apply();
+				}
+			}
+			Separator();
+			if (Button("Apply")) {
+				Tex::ClearError();
+				Apply(kAllParts);
+			}
+			SameLine();
+			if (Button("Reset neck seam")) {
+				std::fill_n(v.seamColor, 3, 1.0f);
+				v.neckTone = 1.0f;
+				v.neckWarmth = 0.0f;
+				v.seamSaturation = 1.0f;
+				v.seamStrength = 1.0f;
+				SetValues(target.id, v);
+				Apply(kAllParts);
+			}
+			SameLine();
+			Checkbox("Live preview", &g_live);
+		}
+
 		// ---------------------------------------------------------------- tab: Target
 		void TargetTab()
 		{
@@ -622,10 +1029,49 @@ namespace FMST::UI
 					changed |= Slider("Shine size", "##shinesize", &v.shineSize, 0.25f, 3.0f, "Above 1 bigger and softer, below 1 smaller and sharper.");
 				}
 			} else if (g_part == 1) {
+				if (Button("Same as the skin")) {
+					// the skin's current colour, copied to the head
+					v.headIndependent = true;
+					v.headTone = v.tone;
+					std::copy_n(v.color, 3, v.headColor);
+					v.headContrast = v.contrast;
+					v.headSaturation = v.saturation;
+					v.headExact = v.exactColor;
+					std::copy_n(v.target, 3, v.headTarget);
+					v.headDetail = v.detail;
+					v.headDetailSize = v.detailSize;
+					v.headSet[0] = '\0';  // same skin set as the body
+					v.faceTone = 1.0f;
+					std::fill_n(v.faceColor, 3, 1.0f);
+					changed = true;
+				}
+				Tip("Copies the skin's current colour settings (tone, colour, exact colour, contrast, saturation, smooth / sharp, "
+					"skin set) to the head and switches Head independent on, so you can fine-tune only the head.");
+				SameLine();
+				if (Button("Original head")) {
+					// the head as it is without this mod: no colour change, its own texture
+					v.headIndependent = true;
+					v.headTone = 1.0f;
+					std::fill_n(v.headColor, 3, 1.0f);
+					v.headContrast = 1.0f;
+					v.headSaturation = 1.0f;
+					v.headExact = false;
+					v.headDetail = 0.0f;
+					std::snprintf(v.headSet, sizeof(v.headSet), "-");
+					v.headFile[0] = '\0';
+					v.faceTone = 1.0f;
+					std::fill_n(v.faceColor, 3, 1.0f);
+					v.autoMatch = false;
+					changed = true;
+				}
+				Tip("The head's own texture and colour, as without FMPostRacemenu (the body keeps its settings).");
 				changed |= Checkbox("Head independent", &v.headIndependent);
 				Tip("Off: the head follows the skin, with the colour offset below. On: the head gets its own colour settings.");
+				if (v.mode == kTextureMode) {
+					changed |= HeadFileRow(v);
+				}
 				if (v.headIndependent) {
-					if (v.mode == kTextureMode) {
+					if (v.mode == kTextureMode && !v.headFile[0]) {
 						changed |= SetCombo("Head source", "##headset", v.headSet, sizeof(v.headSet), true);
 						Tip("The head can use another skin set than the body.");
 					}
@@ -643,29 +1089,7 @@ namespace FMST::UI
 					"Shine of the head against the body. A shine difference also shows as a line at the neck.");
 
 				if (v.mode == kTextureMode) {
-					SeparatorText("Neck seam");
-					changed |= Checkbox("Blend head (bottom of the neck)", &v.neckHead);
-					Tip("Changes the neck end of the head texture, fading out towards the face.");
-					SameLine();
-					changed |= Checkbox("Blend body (top of the skin)", &v.neckBody);
-					Tip("Changes the neck end of the body texture, fading out towards the shoulders. "
-						"With both on, the change is split: the head and the body each go half way.");
-					if (v.neckHead || v.neckBody) {
-						if (st.expAutoNeck) {
-							changed |= Checkbox("Auto neck match (experimental)", &v.neckAuto);
-							Tip("Measures the colours on both sides of the real seam (from the meshes) and evens them out. "
-								"The sliders below then fine-tune on top of it.");
-						}
-						changed |= Slider("Neck tone", "##necktone", &v.neckTone, 0.8f, 1.2f,
-							"The head's neck against the body: below 1 the head side gets darker (or the body side lighter), above 1 the other way.");
-						changed |= Slider("Neck warmth", "##neckwarmth", &v.neckWarmth, -1.0f, 1.0f,
-							"The head's neck against the body: below 0 cooler (less red), above 0 warmer.");
-						changed |= Slider(st.expMeshSeam ? "Blend width" : "Blend height", "##neckheight", &v.neckHeight, 0.02f, 0.6f,
-							st.expMeshSeam ? "How far from the real seam (from the meshes) the blend reaches, in texture size. Small = only the seam." :
-											 "How far from the texture edge the blend reaches, as part of the texture's height. Small = only the edge.");
-						TextColored(kGrey, st.expMeshSeam ? "Follows the real seam from the meshes." :
-															"Blends from the texture edge. For the real seam, switch on \"Neck seam from the meshes\" (Troubleshoot).");
-					}
+					TextColored(kGrey, "Neck seam: see the Neck seam tab.");
 					if (!v.headIndependent) {
 						changed |= Checkbox("Match face to body (auto)", &v.autoMatch);
 						Tip("Measures body and face as the game draws them and evens out the whole face colour.");
@@ -840,6 +1264,12 @@ namespace FMST::UI
 
 		void __stdcall Render()
 		{
+			{
+				auto io = GetIO();
+				g_tick++;
+				Probe::Tick(io->DisplaySize.x, io->DisplaySize.y);
+				MatchTick();
+			}
 			if (RaceMenuOpen()) {
 				TextColored(kWarn, "RaceMenu is open: the player is left to RaceMenu.");
 			}
@@ -850,6 +1280,10 @@ namespace FMST::UI
 				}
 				if (BeginTabItem("PostPreset")) {
 					PostPresetTab();
+					EndTabItem();
+				}
+				if (BeginTabItem("Neck seam")) {
+					NeckSeamTab();
 					EndTabItem();
 				}
 				if (BeginTabItem("Troubleshoot")) {
@@ -869,6 +1303,10 @@ namespace FMST::UI
 		}
 		SKSEMenuFramework::SetSection("FMPostRacemenu");
 		SKSEMenuFramework::AddSectionItem("Skin & Hair", Render);
+		g_pickWindow = SKSEMenuFramework::AddWindow(RenderPick, true);
+		if (g_pickWindow) {
+			g_pickWindow->IsOpen = false;
+		}
 		logger::info("Menu registered");
 	}
 }
