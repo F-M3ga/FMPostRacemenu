@@ -66,12 +66,12 @@ jobs:
           if ($pdb) { Copy-Item $pdb.FullName $root/ }
           Copy-Item README.md package/FMPostRacemenu_README.md
 
-          # 64 tiny placeholder textures for texture mode (4x4, uncompressed). The mod shows its
+          # 128 tiny placeholder textures for texture mode (4x4, uncompressed). The mod shows its
           # recoloured skin through them; they are never drawn themselves.
           $tex = "package/textures/FMPostRacemenu"
           New-Item -ItemType Directory -Force -Path $tex | Out-Null
           New-Item -ItemType Directory -Force -Path "package/SKSE/Plugins/FMPostRacemenu/Presets" | Out-Null
-          for ($i = 0; $i -lt 64; $i++) {
+          for ($i = 0; $i -lt 128; $i++) {
             $ms = New-Object System.IO.MemoryStream
             $w = New-Object System.IO.BinaryWriter($ms)
             $w.Write([byte[]](0x44, 0x44, 0x53, 0x20))   # "DDS "

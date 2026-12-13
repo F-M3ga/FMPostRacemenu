@@ -33,6 +33,34 @@ Everything with the game's hair shader: hair, brows, beards, wigs (also SMP hair
   Found by the mesh, node or texture name ("brow", "beard", "mustache", ...).
 - **Apply hair** changes only the hair. Presets, Keep and My look include the hair.
 
+## Menu (0.2)
+
+Three tabs:
+
+- **Target**: player, console selection, nearby list, and a short card of who is selected.
+- **PostPreset**: preset dropdown with Load / Assign, all assignments as a dropdown, *My look every save*, then
+  **Skin | Head | Hair**. Only the settings of the part you pick are shown.
+- **Troubleshoot**: status, free texture slots, errors, settings (RaceMenu takes over, auto refresh), re-apply / reset.
+
+## Head and neck seam (0.2)
+
+- **Head independent**: off = the head follows the skin plus a head colour offset (tone + colour). On = the head
+  has its own colour, exact colour, contrast, saturation and smooth / sharp.
+- **Head gloss**: shine of the head against the body (a shine difference also reads as a line at the neck).
+- **Neck tone / Neck warmth / Blend height** (texture mode): only the bottom of the head texture is changed, with a
+  smooth fade upwards, so the head's neck edge can be matched to the body without changing the face.
+
+## Hair fix (0.2)
+
+Many hair textures are almost black (the strands live in the alpha channel), so multiplying them could never reach
+a light colour. With **Exact colour** in texture mode the hair is now *dyed*: the texture gets the picked colour with
+its own light/dark detail kept, and the hair tint is set to neutral so the game shows the dye as picked.
+
+## Texture slots (0.2)
+
+128 slots, and parts that use the same texture with the same settings now share one slot (a body has many parts
+with the same few textures), so "All texture slots are in use" should not happen any more.
+
 ## RaceMenu
 
 The mod never changes the player while RaceMenu (showracemenu, character creation) is open.

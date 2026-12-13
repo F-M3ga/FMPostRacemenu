@@ -257,7 +257,7 @@ namespace FMST
 			// gloss follows smoothness (texture mode): smooth skin gets a softer, bigger shine, sharp skin a
 			// smaller, crisper one
 			float shine = Clamp(a_v.shineSize, 0.1f, 4.0f);
-			float gloss = Clamp(a_v.gloss, 0.0f, 3.0f);
+			float gloss = Clamp(a_v.gloss, 0.0f, 3.0f) * (a_face ? Clamp(a_v.headGloss, 0.0f, 3.0f) : 1.0f);
 			if (a_v.glossFollows && a_v.mode == kTextureMode) {
 				const float d = Clamp(a_v.detail, -1.0f, 1.0f);
 				shine *= 1.0f - 0.4f * d;
@@ -330,7 +330,7 @@ namespace FMST
 			if (a_mat && a_orig.origFaceTint && a_mat->GetFeature() == Feature::kFaceGen) {
 				static_cast<RE::BSLightingShaderMaterialFacegen*>(a_mat)->tintTexture = a_orig.origFaceTint;
 			}
-			Tex::Release(a_orig.tintSlot);
+			Tex::Release(a_orig.tintSlot, a_orig.ours);
 			a_orig.tintSlot = -1;
 			a_orig.tintRequested = false;
 		}
@@ -344,7 +344,7 @@ namespace FMST
 			if (a_mat && a_orig.origDiffuse) {
 				a_mat->diffuseTexture = a_orig.origDiffuse;
 			}
-			Tex::Release(a_orig.slot);
+			Tex::Release(a_orig.slot, a_orig.ours);
 			a_orig.slot = -1;
 			a_orig.requested = false;
 		}
@@ -601,10 +601,10 @@ namespace FMST
 				const bool live = seen && it->first->material == it->second.ours;
 				if (!live) {
 					if (it->second.slot >= 0) {
-						Tex::Release(it->second.slot);
+						Tex::Release(it->second.slot, it->second.ours);
 					}
 					if (it->second.tintSlot >= 0) {
-						Tex::Release(it->second.tintSlot);
+						Tex::Release(it->second.tintSlot, it->second.ours);
 					}
 					it = a_originals.erase(it);
 				} else {
@@ -636,10 +636,10 @@ namespace FMST
 			}
 			for (auto& [lsp, orig] : originals) {
 				if (orig.slot >= 0) {
-					Tex::Release(orig.slot);
+					Tex::Release(orig.slot, orig.ours);
 				}
 				if (orig.tintSlot >= 0) {
-					Tex::Release(orig.tintSlot);
+					Tex::Release(orig.tintSlot, orig.ours);
 				}
 			}
 			originals.clear();
@@ -753,7 +753,7 @@ namespace FMST
 						}
 						it = originals.insert_or_assign(lsp, orig).first;
 					}
-					Write(static_cast<MatBase*>(lsp->material), it->second, a_values, true, true, who.c_str());
+					Write(static_cast<MatBase*>(lsp->material), it->second, HeadView(a_values), true, true, who.c_str());
 					face++;
 					if (it->second.swappedFace) {
 						faceTinted++;
@@ -793,44 +793,53 @@ namespace FMST
 			auto skins = FindSkins(a_actor, originals);
 			Prune(originals, skins);
 
-			Tex::Params bodyParams;
-			bodyParams.tone = a_values.tone;
-			bodyParams.contrast = a_values.contrast;
-			bodyParams.saturation = a_values.saturation;
-			std::copy_n(a_values.color, 3, bodyParams.color);
-			bodyParams.opacity = a_values.opacity;
-			bodyParams.detail = a_values.detail;
-			bodyParams.detailSize = a_values.detailSize;
-			if (a_values.exactColor) {
-				// the texture is measured and its average becomes the picked colour; the skin tone and
-				// colour sliders are not used then (the face fine-tune still is)
-				bodyParams.exact = true;
-				std::copy_n(a_values.target, 3, bodyParams.target);
-				bodyParams.tone = 1.0f;
-				std::fill_n(bodyParams.color, 3, 1.0f);
-			}
+			// recolour settings from a skin / head / hair set of values
+			auto makeParams = [](const Values& a_v) {
+				Tex::Params p;
+				p.tone = a_v.tone;
+				p.contrast = a_v.contrast;
+				p.saturation = a_v.saturation;
+				std::copy_n(a_v.color, 3, p.color);
+				p.opacity = a_v.opacity;
+				p.detail = a_v.detail;
+				p.detailSize = a_v.detailSize;
+				if (a_v.exactColor) {
+					// the texture is measured and its average becomes the picked colour; tone and colour
+					// sliders are not used then (the face fine-tune still is)
+					p.exact = true;
+					std::copy_n(a_v.target, 3, p.target);
+					p.tone = 1.0f;
+					std::fill_n(p.color, 3, 1.0f);
+				}
+				return p;
+			};
+			Tex::Params bodyParams = makeParams(a_values);
+			const Values headValues = HeadView(a_values);
 
 			const Values hairValues = HairView(a_values);
-			Tex::Params hairParams;
-			hairParams.tone = hairValues.tone;
-			hairParams.contrast = hairValues.contrast;
-			hairParams.saturation = hairValues.saturation;
-			std::copy_n(hairValues.color, 3, hairParams.color);
-			hairParams.opacity = hairValues.opacity;
-			hairParams.detail = hairValues.detail;
-			hairParams.detailSize = hairValues.detailSize;
+			Tex::Params hairParams = makeParams(hairValues);
 			hairParams.hairShader = true;
 			if (hairValues.exactColor) {
-				hairParams.exact = true;
+				// hair textures are often very dark or black (the strands are in the alpha): dye them,
+				// and the hair colour (tint) is set to neutral below so the shader shows the dye as it is
+				hairParams.exact = false;
+				hairParams.dye = true;
 				std::copy_n(hairValues.target, 3, hairParams.target);
-				hairParams.tone = 1.0f;
-				std::fill_n(hairParams.color, 3, 1.0f);
 			}
 
-			Tex::Params faceParams = bodyParams;
+			Tex::Params faceParams = makeParams(headValues);
 			faceParams.tone *= a_values.faceTone;
 			for (int c = 0; c < 3; ++c) {
 				faceParams.color[c] *= a_values.faceColor[c];
+			}
+			// neck seam: the bottom of the head texture fades towards these multipliers
+			{
+				const float tone = Clamp(a_values.neckTone, 0.7f, 1.3f);
+				const float warm = Clamp(a_values.neckWarmth, -1.0f, 1.0f) * 0.08f;
+				faceParams.neck[0] = tone * (1.0f + warm);
+				faceParams.neck[1] = tone;
+				faceParams.neck[2] = tone * (1.0f - warm);
+				faceParams.neckHeight = Clamp(a_values.neckHeight, 0.02f, 0.6f);
 			}
 
 			// the body texture the face is matched to: the main body, not hands or feet.
@@ -909,7 +918,19 @@ namespace FMST
 				auto& orig = it->second;
 				mat = static_cast<MatBase*>(lsp->material);
 				// light values; the colour goes into the texture
-				Write(mat, orig, s.isHair ? hairValues : a_values, !s.isBody && !s.isHair, false, who.c_str());
+				if (s.isHair && hairValues.exactColor) {
+					// dyed hair: neutral hair colour (tint), so the dye shows as picked
+					Values neutral = hairValues;
+					neutral.tone = 1.0f;
+					neutral.opacity = 1.0f;
+					const float t[3]{ orig.tint.red, orig.tint.green, orig.tint.blue };
+					for (int c = 0; c < 3; ++c) {
+						neutral.color[c] = 1.0f / std::max(t[c], 0.02f);
+					}
+					Write(mat, orig, neutral, false, true, who.c_str());
+				} else {
+					Write(mat, orig, s.isHair ? hairValues : s.isBody ? a_values : headValues, !s.isBody && !s.isHair, false, who.c_str());
+				}
 
 				// another mod (skin swap, transformation, NiOverride) put its own texture on our material:
 				// recolour that one from now on
@@ -927,7 +948,7 @@ namespace FMST
 				}
 
 				Tex::Match faceMatch;
-				if (!s.isBody && !s.isHair && a_values.autoMatch && bestScore >= 0) {
+				if (!s.isBody && !s.isHair && a_values.autoMatch && !a_values.headIndependent && bestScore >= 0) {
 					faceMatch = match;
 					faceMatch.on = true;
 					faceMatch.strength = a_values.matchStrength;
@@ -1731,10 +1752,10 @@ namespace FMST
 		for (auto& [id, list] : g_originals) {
 			for (auto& [lsp, orig] : list) {
 				if (orig.slot >= 0) {
-					Tex::Release(orig.slot);
+					Tex::Release(orig.slot, orig.ours);
 				}
 				if (orig.tintSlot >= 0) {
-					Tex::Release(orig.tintSlot);
+					Tex::Release(orig.tintSlot, orig.ours);
 				}
 			}
 		}
@@ -1827,6 +1848,24 @@ namespace FMST
 		v.rim = 1.0f;
 		v.faceTone = 1.0f;
 		std::fill_n(v.faceColor, 3, 1.0f);
+		return v;
+	}
+
+	Values HeadView(const Values& a_values)
+	{
+		if (!a_values.headIndependent) {
+			return a_values;
+		}
+		Values v = a_values;
+		v.tone = a_values.headTone;
+		std::copy_n(a_values.headColor, 3, v.color);
+		v.contrast = a_values.headContrast;
+		v.saturation = a_values.headSaturation;
+		v.exactColor = a_values.headExact;
+		std::copy_n(a_values.headTarget, 3, v.target);
+		v.detail = a_values.headDetail;
+		v.detailSize = a_values.headDetailSize;
+		v.autoMatch = false;  // its own colour: no matching to the body
 		return v;
 	}
 

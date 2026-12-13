@@ -13,7 +13,7 @@ namespace FMST::Tex
 {
 	namespace
 	{
-		constexpr int kSlots = 64;
+		constexpr int kSlots = 128;
 		constexpr std::size_t kCacheMax = 8;  // decoded originals kept in RAM (a 4K texture is 64 MB)
 		const DirectX::TEX_FILTER_FLAGS kFilter = DirectX::TEX_FILTER_LINEAR | DirectX::TEX_FILTER_FORCE_NON_WIC;
 
@@ -33,9 +33,20 @@ namespace FMST::Tex
 
 			bool used{ false };
 			std::uint32_t generation{ 0 };
-			RE::NiPointer<RE::BSLightingShaderProperty> owner;  // keeps the property alive while we work
-			RE::BSShaderMaterial* ours{ nullptr };
+			// every material that shows this texture: parts with the same source texture and the same
+			// settings share one slot (a body has many parts with the same few textures)
+			struct User
+			{
+				RE::NiPointer<RE::BSLightingShaderProperty> owner;  // keeps the property alive while we work
+				RE::BSShaderMaterial* ours{ nullptr };
+			};
+			std::vector<User> users;
 			bool faceTint{ false };  // shown as the FaceGen tint texture, not the diffuse
+			bool ready{ false };     // the recoloured texture is on the GPU
+			// what this slot makes
+			std::string keyPath;
+			Params keyParams;
+			Match keyMatch;
 		};
 		std::array<Slot, kSlots> g_slots;
 		int g_initState{ 0 };  // 0 not tried, 1 ready, -1 failed
@@ -375,6 +386,97 @@ namespace FMST::Tex
 		}
 
 
+		// ---------------------------------------------------------------- dye (hair)
+		// Every pixel gets the target colour, made lighter or darker by how its brightness compares with
+		// the average of the opaque pixels. Very dark and even black hair textures (strands in the alpha)
+		// get the colour this way; multiplying them can never reach it.
+		void Dye(const DirectX::Image& a_src, DirectX::ScratchImage& a_dst, const Params& a_p, const std::string& a_what)
+		{
+			if (FAILED(a_dst.Initialize2D(a_src.format, a_src.width, a_src.height, 1, 1))) {
+				throw std::runtime_error("out of memory");
+			}
+			auto lum = [](const std::uint8_t* a_px) {
+				return (0.299f * a_px[0] + 0.587f * a_px[1] + 0.114f * a_px[2]) / 255.0f;
+			};
+			// average brightness of the opaque part (alpha >= half); all pixels if hardly any are opaque
+			double sum = 0, sumAll = 0;
+			std::size_t n = 0, nAll = 0;
+			for (int j = 0; j < kGrid; ++j) {
+				for (int i = 0; i < kGrid; ++i) {
+					const auto* px = PixelAt(a_src, (i + 0.5f) / kGrid, (j + 0.5f) / kGrid);
+					const float l = lum(px);
+					sumAll += l;
+					++nAll;
+					if (px[3] >= 128) {
+						sum += l;
+						++n;
+					}
+				}
+			}
+			const float mean = static_cast<float>(n >= 16 ? sum / n : sumAll / std::max<std::size_t>(nAll, 1));
+			constexpr float kLift = 0.02f;  // black textures: every pixel gets the target colour
+			const float contrast = std::clamp(a_p.contrast, 0.2f, 4.0f);
+			const float sat = std::clamp(a_p.saturation, 0.0f, 3.0f);
+			const float opacity = std::clamp(a_p.opacity, 0.0f, 1.0f);
+			float target[3];
+			for (int c = 0; c < 3; ++c) {
+				target[c] = std::clamp(a_p.target[c], 0.0f, 1.0f) * std::clamp(a_p.tone, 0.0f, 3.0f) * std::clamp(a_p.color[c], 0.0f, 8.0f);
+			}
+			logger::info("Dye {}: average brightness {:.3f} ({} opaque samples) -> #{:02X}{:02X}{:02X}", a_what, mean, n,
+				int(std::min(1.0f, target[0]) * 255 + 0.5f), int(std::min(1.0f, target[1]) * 255 + 0.5f), int(std::min(1.0f, target[2]) * 255 + 0.5f));
+
+			const DirectX::Image* dst = a_dst.GetImage(0, 0, 0);
+			for (std::size_t y = 0; y < a_src.height; ++y) {
+				const std::uint8_t* in = a_src.pixels + y * a_src.rowPitch;
+				std::uint8_t* out = dst->pixels + y * dst->rowPitch;
+				for (std::size_t x = 0; x < a_src.width; ++x, in += 4, out += 4) {
+					const float r = std::pow((lum(in) + kLift) / (mean + kLift), contrast);
+					float px[3];
+					for (int c = 0; c < 3; ++c) {
+						px[c] = target[c] * r;
+					}
+					const float grey = 0.299f * px[0] + 0.587f * px[1] + 0.114f * px[2];
+					for (int c = 0; c < 3; ++c) {
+						const float v = grey + (px[c] - grey) * sat;
+						const float mixed = in[c] / 255.0f + (v - in[c] / 255.0f) * opacity;
+						out[c] = static_cast<std::uint8_t>(std::clamp(mixed, 0.0f, 1.0f) * 255.0f + 0.5f);
+					}
+					out[3] = in[3];
+				}
+			}
+		}
+
+		// ---------------------------------------------------------------- neck seam
+		// head texture: colour multiplied by a_p.neck, full at the bottom edge, fading out with a smoothstep
+		void Neck(DirectX::ScratchImage& a_img, const Params& a_p)
+		{
+			const float height = std::clamp(a_p.neckHeight, 0.0f, 1.0f);
+			if (height < 0.005f || (std::fabs(a_p.neck[0] - 1.0f) < 0.001f && std::fabs(a_p.neck[1] - 1.0f) < 0.001f && std::fabs(a_p.neck[2] - 1.0f) < 0.001f)) {
+				return;
+			}
+			const DirectX::Image* img = a_img.GetImage(0, 0, 0);
+			const float h = static_cast<float>(img->height);
+			for (std::size_t y = 0; y < img->height; ++y) {
+				// v = 0 at the top, 1 at the bottom (the neck); weight 1 at the bottom, 0 above the blend
+				const float v = (static_cast<float>(y) + 0.5f) / h;
+				float t = std::clamp((v - (1.0f - height)) / height, 0.0f, 1.0f);
+				t = t * t * (3.0f - 2.0f * t);  // smoothstep
+				if (t <= 0.0f) {
+					continue;
+				}
+				float m[3];
+				for (int c = 0; c < 3; ++c) {
+					m[c] = 1.0f + (a_p.neck[c] - 1.0f) * t;
+				}
+				std::uint8_t* p = img->pixels + y * img->rowPitch;
+				for (std::size_t x = 0; x < img->width; ++x, p += 4) {
+					for (int c = 0; c < 3; ++c) {
+						p[c] = static_cast<std::uint8_t>(std::clamp(p[c] * m[c], 0.0f, 255.0f) + 0.5f);
+					}
+				}
+			}
+		}
+
 		// average skin colour of the body as the shader draws it, after our recolour
 		std::optional<std::array<float, 3>> BodyAverage(const DirectX::Image& a_body, const Match& a_m)
 		{
@@ -465,6 +567,30 @@ namespace FMST::Tex
 		}
 
 		// game thread: make the GPU texture and show it through the slot
+		// put the slot's texture on one of its materials (main thread)
+		void ShowOn(Slot& a_s, const Slot::User& a_u)
+		{
+			if (!a_u.owner || a_u.owner->material != a_u.ours || !a_u.ours) {
+				return;  // the part got another material since (reset, rebuilt)
+			}
+			auto mat = static_cast<RE::BSLightingShaderMaterialBase*>(a_u.ours);
+			if (!a_s.faceTint) {
+				mat->diffuseTexture = a_s.tex;
+			} else if (mat->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
+				static_cast<RE::BSLightingShaderMaterialFacegen*>(mat)->tintTexture = a_s.tex;
+			}
+		}
+
+		bool SameKey(const Slot& a_s, const std::string& a_path, const Params& a_params, const Match& a_match, bool a_faceTint)
+		{
+			return a_s.used && a_s.faceTint == a_faceTint && a_s.keyPath == a_path && a_s.keyParams == a_params && a_s.keyMatch == a_match;
+		}
+
+		bool HasUser(const Slot& a_s, RE::BSShaderMaterial* a_ours)
+		{
+			return std::ranges::any_of(a_s.users, [&](const Slot::User& a_u) { return a_u.ours == a_ours; });
+		}
+
 		void Finish(int a_slot, std::uint32_t a_generation, std::shared_ptr<DirectX::ScratchImage> a_mips, std::string a_path)
 		{
 			auto task = SKSE::GetTaskInterface();
@@ -504,13 +630,9 @@ namespace FMST::Tex
 				s.ourRes = res;
 				s.ourSrv = srv;
 
-				if (s.owner && s.owner->material == s.ours) {
-					auto mat = static_cast<RE::BSLightingShaderMaterialBase*>(s.ours);
-					if (!s.faceTint) {
-						mat->diffuseTexture = s.tex;
-					} else if (mat->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
-						static_cast<RE::BSLightingShaderMaterialFacegen*>(mat)->tintTexture = s.tex;
-					}
+				s.ready = true;
+				for (auto& u : s.users) {
+					ShowOn(s, u);
 				}
 			});
 		}
@@ -550,8 +672,13 @@ namespace FMST::Tex
 			}
 
 			DirectX::ScratchImage coloured;
-			Recolour(*src, coloured, params);
+			if (a_job.params.dye) {
+				Dye(*src, coloured, a_job.params, a_job.path);
+			} else {
+				Recolour(*src, coloured, params);
+			}
 			Detail(coloured, params.detail, params.detailSize);
+			Neck(coloured, params);
 
 			auto mips = std::make_shared<DirectX::ScratchImage>();
 			if (FAILED(DirectX::GenerateMipMaps(*coloured.GetImage(0, 0, 0), kFilter, 0, *mips))) {
@@ -678,6 +805,38 @@ namespace FMST::Tex
 			SetError("Could not open " + a_path);
 			return false;
 		}
+		// already showing exactly this? nothing to do
+		if (a_slot >= 0 && a_slot < kSlots && SameKey(g_slots[a_slot], a_path, a_params, a_match, a_faceTint)) {
+			auto& cur = g_slots[a_slot];
+			if (!HasUser(cur, a_ours)) {
+				cur.users.push_back({ RE::NiPointer<RE::BSLightingShaderProperty>(a_lsp), a_ours });
+				if (cur.ready) {
+					ShowOn(cur, cur.users.back());
+				}
+			}
+			return true;
+		}
+		// another part already makes this texture: share its slot
+		for (int i = 0; i < kSlots; ++i) {
+			auto& other = g_slots[i];
+			if (i == a_slot || !SameKey(other, a_path, a_params, a_match, a_faceTint)) {
+				continue;
+			}
+			if (a_slot >= 0) {
+				Release(a_slot, a_ours);
+			}
+			other.users.push_back({ RE::NiPointer<RE::BSLightingShaderProperty>(a_lsp), a_ours });
+			if (other.ready) {
+				ShowOn(other, other.users.back());
+			}
+			a_slot = i;
+			return true;
+		}
+		// the current slot is shared with parts that keep the old settings: leave it to them
+		if (a_slot >= 0 && a_slot < kSlots && g_slots[a_slot].users.size() > 1) {
+			Release(a_slot, a_ours);
+			a_slot = -1;
+		}
 		if (a_slot < 0) {
 			for (int i = 0; i < kSlots; ++i) {
 				if (!g_slots[i].used && g_slots[i].tex) {
@@ -693,9 +852,13 @@ namespace FMST::Tex
 
 		auto& s = g_slots[a_slot];
 		s.used = true;
-		s.owner.reset(a_lsp);
-		s.ours = a_ours;
+		s.users.clear();
+		s.users.push_back({ RE::NiPointer<RE::BSLightingShaderProperty>(a_lsp), a_ours });
 		s.faceTint = a_faceTint;
+		s.keyPath = a_path;
+		s.keyParams = a_params;
+		s.keyMatch = a_match;
+		s.ready = false;
 		++s.generation;
 
 		Job job;
@@ -720,10 +883,17 @@ namespace FMST::Tex
 		return true;
 	}
 
-	void Release(int a_slot)
+	void Release(int a_slot, RE::BSShaderMaterial* a_ours)
 	{
 		if (a_slot < 0 || a_slot >= kSlots) {
 			return;
+		}
+		if (a_ours) {
+			auto& users = g_slots[a_slot].users;
+			std::erase_if(users, [&](const Slot::User& a_u) { return a_u.ours == a_ours; });
+			if (!users.empty()) {
+				return;  // still shown on other parts
+			}
 		}
 		{
 			std::lock_guard lock(g_jobLock);
@@ -732,8 +902,11 @@ namespace FMST::Tex
 		auto& s = g_slots[a_slot];
 		++s.generation;  // drop work that is still on its way
 		s.used = false;
-		s.owner.reset();
-		s.ours = nullptr;
+		s.users.clear();
+		s.ready = false;
+		s.keyPath.clear();
+		s.keyParams = Params{};
+		s.keyMatch = Match{};
 		s.faceTint = false;
 		if (s.tex && s.tex->rendererTexture) {
 			auto rt = s.tex->rendererTexture;

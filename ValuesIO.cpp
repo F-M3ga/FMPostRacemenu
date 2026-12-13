@@ -63,6 +63,23 @@ namespace FMST::ValuesIO
 			{ "hairShineSize", &v.hairShineSize, nullptr, nullptr, 0.1f, 4.0f },
 			{ "browsFollow", nullptr, &v.browsFollow },
 			{ "beardFollow", nullptr, &v.beardFollow },
+			{ "headIndependent", nullptr, &v.headIndependent },
+			{ "headTone", &v.headTone, nullptr, nullptr, 0.0f, 3.0f },
+			{ "headColorR", &v.headColor[0], nullptr, nullptr, 0.0f, 2.0f },
+			{ "headColorG", &v.headColor[1], nullptr, nullptr, 0.0f, 2.0f },
+			{ "headColorB", &v.headColor[2], nullptr, nullptr, 0.0f, 2.0f },
+			{ "headContrast", &v.headContrast, nullptr, nullptr, 0.2f, 4.0f },
+			{ "headSaturation", &v.headSaturation, nullptr, nullptr, 0.0f, 3.0f },
+			{ "headExact", nullptr, &v.headExact },
+			{ "headTargetR", &v.headTarget[0], nullptr, nullptr, 0.0f, 1.0f },
+			{ "headTargetG", &v.headTarget[1], nullptr, nullptr, 0.0f, 1.0f },
+			{ "headTargetB", &v.headTarget[2], nullptr, nullptr, 0.0f, 1.0f },
+			{ "headDetail", &v.headDetail, nullptr, nullptr, -1.0f, 1.0f },
+			{ "headDetailSize", &v.headDetailSize, nullptr, nullptr, 0.25f, 4.0f },
+			{ "headGloss", &v.headGloss, nullptr, nullptr, 0.0f, 3.0f },
+			{ "neckTone", &v.neckTone, nullptr, nullptr, 0.7f, 1.3f },
+			{ "neckWarmth", &v.neckWarmth, nullptr, nullptr, -1.0f, 1.0f },
+			{ "neckHeight", &v.neckHeight, nullptr, nullptr, 0.02f, 0.6f },
 		};
 	}
 

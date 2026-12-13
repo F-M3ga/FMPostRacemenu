@@ -83,7 +83,28 @@ namespace FMST
 		float hairShineSize{ 1.0f };
 		bool browsFollow{ true };  // brows get the hair settings (off: brows keep their own colour)
 		bool beardFollow{ true };  // beard / facial hair get the hair settings
+
+		// head: off = the head follows the skin (with faceTone / faceColor as offset); on = its own settings
+		bool headIndependent{ false };
+		float headTone{ 1.0f };
+		float headColor[3]{ 1.0f, 1.0f, 1.0f };
+		float headContrast{ 1.0f };
+		float headSaturation{ 1.0f };
+		bool headExact{ false };
+		float headTarget[3]{ 0.53f, 0.42f, 0.38f };
+		float headDetail{ 0.0f };
+		float headDetailSize{ 1.0f };
+		float headGloss{ 1.0f };  // gloss of the head against the body (a shine difference shows as a seam too)
+
+		// neck seam (texture mode): the bottom of the head texture (the neck) is nudged towards the body,
+		// fading out smoothly towards the face
+		float neckTone{ 1.0f };    // 0.8 .. 1.2
+		float neckWarmth{ 0.0f };  // -1 cooler .. 1 warmer
+		float neckHeight{ 0.15f }; // how far up the head texture the change reaches (part of its height)
 	};
+
+	// the head's controls: the skin's, or its own when headIndependent is on
+	Values HeadView(const Values& a_values);
 
 	// the hair controls as a skin Values (so the same code changes both)
 	Values HairView(const Values& a_values);

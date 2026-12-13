@@ -25,6 +25,15 @@ namespace FMST::Tex
 		float shaderTint[3]{ -1.0f, -1.0f, -1.0f };
 		bool hairShader{ false };  // the hair shader multiplies texture and tint; the skin shader mixes them
 
+		// dye (hair exact colour): every pixel becomes `target`, keeping only how much lighter or darker it is
+		// than the texture's average. Works on very dark or black hair textures (the shape is in the alpha).
+		bool dye{ false };
+
+		// neck seam (head texture): multiplies the colour, full at the bottom edge (the neck), fading out
+		// smoothly upwards over neckHeight of the texture
+		float neck[3]{ 1.0f, 1.0f, 1.0f };
+		float neckHeight{ 0.0f };
+
 		float detail{ 0.0f };      // -1 smooth (blur) .. 1 sharp, after the recolour
 		float detailSize{ 1.0f };  // the size of the details it works on (1 = pores and small spots)
 
@@ -57,7 +66,9 @@ namespace FMST::Tex
 		const Params& a_params, const Match& a_match, int& a_slot, bool a_faceTint = false);
 
 	// main thread: free a slot (the caller puts the original diffuse back)
-	void Release(int a_slot);
+	// a_ours: only this material stops using the slot (it stays for the other parts that share it);
+	// nullptr frees the slot for everyone
+	void Release(int a_slot, RE::BSShaderMaterial* a_ours = nullptr);
 
 	bool IsSlotTexture(RE::NiSourceTexture* a_tex);
 	int FreeSlots();
