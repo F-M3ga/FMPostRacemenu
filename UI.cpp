@@ -241,19 +241,59 @@ namespace FMST::UI
 			return clicked;
 		}
 
+		// a recommended swatch as it is used: in texture mode (and for hair) the colour it shows, as an exact colour,
+		// so every swatch in the block works the same way
+		Palette::Swatch AsUsed(const ColourRef& a_c, const Palette::Swatch& a_s)
+		{
+			if (a_s.hasRgb || !(a_c.texture || a_c.hair)) {
+				return a_s;
+			}
+			float rgb[3];
+			Palette::Preview(a_s, rgb);
+			return Palette::FromRgb(a_s.name, rgb);
+		}
+
 		// returns true when a swatch was picked
 		bool PaletteSection(const ColourRef& a_v)
 		{
-			if (!CollapsingHeader(a_v.hair ? "Hair colour palette" : "Colour palette", a_v.hair ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
+			if (!CollapsingHeader(a_v.hair ? "Hair colours" : "Colours", ImGuiTreeNodeFlags_DefaultOpen)) {
 				return false;
 			}
 			PushID(a_v.id);
 			bool picked = false;
 
-			TextColored(kGrey, "My palette  (click = use, right-click = rename / move / remove)");
+			// recommended first
+			TextColored(kGrey, a_v.hair ? "Natural hair colours  (right-click = add to favourites)" : "Recommended  (right-click = add to favourites)");
+			const auto& rec = a_v.hair ? Palette::RecommendedHair() : Palette::Recommended();
+			for (std::size_t i = 0; i < rec.size(); ++i) {
+				if (i % 8 != 0) {
+					SameLine();
+				}
+				PushID(static_cast<int>(1000 + i));
+				const auto sw = AsUsed(a_v, rec[i]);
+				if (SwatchButton("##rec", sw)) {
+					UseSwatch(a_v, sw);
+					picked = true;
+				}
+				if (BeginPopupContextItem("##recmenu")) {
+					Text("%s", sw.name.c_str());
+					if (sw.hasRgb) {
+						SameLine();
+						TextColored(kGrey, "#%s", Palette::Hex(sw.rgb).c_str());
+					}
+					if (MenuItem("Add to favourites")) {
+						Palette::Add(sw, g_palMessage);
+					}
+					EndPopup();
+				}
+				PopID();
+			}
+
+			// your favourites right under it
+			TextColored(kGrey, "Favourites  (click = use, right-click = rename / move / remove)");
 			const auto mine = Palette::Mine();
 			if (mine.empty()) {
-				TextColored(kGrey, "Empty. Add colours below.");
+				TextColored(kGrey, "None yet: right-click a colour above, or use \"Add a colour\" below.");
 			}
 			for (std::size_t i = 0; i < mine.size(); ++i) {
 				if (i % 8 != 0) {
@@ -284,7 +324,7 @@ namespace FMST::UI
 					if (MenuItem("Move later", nullptr, false, i + 1 < mine.size())) {
 						Palette::Move(i, +1, g_palMessage);
 					}
-					if (MenuItem("Set to the current skin colour")) {
+					if (MenuItem(a_v.hair ? "Set to the current hair colour" : "Set to the current skin colour")) {
 						Palette::Replace(i, CurrentSwatch(a_v, mine[i].name.c_str()), g_palMessage);
 					}
 					if (MenuItem("Remove")) {
@@ -294,56 +334,43 @@ namespace FMST::UI
 				}
 				PopID();
 			}
-
-			// add a colour: picker (RGB / HSV / hex) or typed hex
-			Spacing();
-			Text("Add a colour");
-			SetNextItemWidth(-1.0f);
-			if (ColorEdit3("##newcolor", g_newColor, ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_PickerHueBar)) {
-				std::snprintf(g_newHex, sizeof(g_newHex), "%s", Palette::Hex(g_newColor).c_str());
-			}
-			Tip("Click the colour square for the full picker with RGB, HSV and Hex, like RaceMenu.");
-			Text("Hex");
-			SameLine();
-			SetNextItemWidth(90.0f);
-			if (InputText("##newhex", g_newHex, sizeof(g_newHex))) {
-				Palette::ParseHex(g_newHex, g_newColor);
-			}
-			SameLine();
-			Text("Name");
-			SameLine();
-			SetNextItemWidth(-1.0f);
-			InputText("##newname", g_newName, sizeof(g_newName));
-			if (Button("Add to palette")) {
-				Palette::Add(Palette::FromRgb(g_newName[0] ? g_newName : "Colour", g_newColor), g_palMessage);
-			}
-			Tip("Adds this colour to your palette (Palette.json). It is there in every save, for every character.");
-			SameLine();
-			if (Button("Use now")) {
-				UseSwatch(a_v, Palette::FromRgb("picked", g_newColor));
-				picked = true;
-			}
-			Tip("Puts this colour on the character without adding it to the palette.");
-			SameLine();
-			if (Button(a_v.hair ? "Add current hair" : "Add current skin")) {
-				Palette::Add(CurrentSwatch(a_v, g_newName[0] ? g_newName : "My colour"), g_palMessage);
-			}
-			Tip("Adds the character's current colour (exact colour, or tone + colour) to your palette.");
 			if (!g_palMessage.empty()) {
 				TextColored(kGrey, "%s", g_palMessage.c_str());
 			}
 
-			Spacing();
-			TextColored(kGrey, a_v.hair ? "Natural hair colours (exact colour)" : "Recommended (sets skin tone + skin colour)");
-			const auto& rec = a_v.hair ? Palette::RecommendedHair() : Palette::Recommended();
-			for (std::size_t i = 0; i < rec.size(); ++i) {
-				if (i % 8 != 0) {
-					SameLine();
+			// add a colour: folded away until needed
+			if (CollapsingHeader("Add a colour")) {
+				SetNextItemWidth(-1.0f);
+				if (ColorEdit3("##newcolor", g_newColor, ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_PickerHueBar)) {
+					std::snprintf(g_newHex, sizeof(g_newHex), "%s", Palette::Hex(g_newColor).c_str());
 				}
-				if (SwatchButton(std::format("##rec{}", i).c_str(), rec[i])) {
-					UseSwatch(a_v, rec[i]);
+				Tip("Click the colour square for the full picker with RGB, HSV and Hex, like RaceMenu.");
+				Text("Hex");
+				SameLine();
+				SetNextItemWidth(90.0f);
+				if (InputText("##newhex", g_newHex, sizeof(g_newHex))) {
+					Palette::ParseHex(g_newHex, g_newColor);
+				}
+				SameLine();
+				Text("Name");
+				SameLine();
+				SetNextItemWidth(-1.0f);
+				InputText("##newname", g_newName, sizeof(g_newName));
+				if (Button("Add to favourites")) {
+					Palette::Add(Palette::FromRgb(g_newName[0] ? g_newName : "Colour", g_newColor), g_palMessage);
+				}
+				Tip("Adds this colour to your favourites (Palette.json). They are there in every save, for every character.");
+				SameLine();
+				if (Button("Use now")) {
+					UseSwatch(a_v, Palette::FromRgb("picked", g_newColor));
 					picked = true;
 				}
+				Tip("Puts this colour on the character without adding it to the favourites.");
+				SameLine();
+				if (Button(a_v.hair ? "Add current hair" : "Add current skin")) {
+					Palette::Add(CurrentSwatch(a_v, g_newName[0] ? g_newName : "My colour"), g_palMessage);
+				}
+				Tip("Adds the character's current colour to your favourites.");
 			}
 			PopID();
 			return picked;
