@@ -120,6 +120,10 @@ namespace FMST
 		float headWarmth{ 1.0f };        // subsurface (warm glow) of the head x the skin's
 		float headRim{ 1.0f };           // rim light of the head x the skin's
 		bool headLightFromBody{ false };  // the head gets exactly the body's light values (subsurface, rim, gloss, shine)
+
+		// 0.6 (experimental): screen calibration of the exact colours, so a spot on screen shows the picked colour
+		float screenSkin[3]{ 1.0f, 1.0f, 1.0f };
+		float screenHair[3]{ 1.0f, 1.0f, 1.0f };
 	};
 
 	// mod-wide settings (Data\SKSE\Plugins\FMPostRacemenu\Settings.ini)
@@ -133,6 +137,7 @@ namespace FMST
 		bool expMeshSeam{ false };    // neck seam follows the real seam from the meshes instead of the texture edge
 		bool expAutoNeck{ false };    // auto neck match (needs the meshes too)
 		bool expFullSet{ false };     // skin sets also bring their normal / specular / subsurface maps
+		bool expScreenExact{ false };  // "exact on screen": calibrate skin / hair exact colours on a picked spot
 		std::string skinRoots{ "BodySkin;textures\\BodyChange;textures\\FMPostRacemenu\\Skins" };
 	};
 	Settings GetSettings();

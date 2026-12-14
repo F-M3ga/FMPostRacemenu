@@ -33,6 +33,15 @@ Everything with the game's hair shader: hair, brows, beards, wigs (also SMP hair
   Found by the mesh, node or texture name ("brow", "beard", "mustache", ...).
 - **Apply hair** changes only the hair. Presets, Keep and My look include the hair.
 
+## 0.6
+
+- Experimental "Exact colour on screen" (Troubleshoot > Experimental). The exact colour is the colour *before* light;
+  in game, sun, subsurface, gloss and Open Shaders / ENB change what you see. With this on, Skin and Hair get
+  "Pick a skin spot / Pick a hair spot" and "Calibrate" under Exact colour: the mod reads that spot on screen (6
+  readings averaged) and nudges a screen correction until the spot shows the picked colour (within 2 %, max 16 steps).
+  It checks that the spot follows each change and undoes itself when it does not; "Undo" and "Reset" are there too.
+  Hair needs texture mode and Exact colour (the hair is dyed).
+
 ## 0.5.1
 
 - Fix: the face match ("Match face to body") undid every Neck seam change of the whole head, so the screen Match kept

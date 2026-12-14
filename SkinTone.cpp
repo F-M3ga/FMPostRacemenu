@@ -1271,6 +1271,23 @@ namespace FMST
 				faceParams.color[c] *= a_values.faceColor[c];
 			}
 			const Settings settings = CurrentSettings();
+			// screen calibration (experimental): exact colours as they really show on screen, after light and
+			// post-processing. A multiplier on top of the exact colour, found with "Calibrate on screen".
+			if (settings.expScreenExact) {
+				if (a_values.exactColor) {
+					for (int c = 0; c < 3; ++c) {
+						bodyParams.after[c] = Clamp(a_values.screenSkin[c], 0.25f, 4.0f);
+						if (!a_values.headIndependent) {
+							faceParams.after[c] *= bodyParams.after[c];  // the head follows the skin
+						}
+					}
+				}
+				if (hairParams.dye) {
+					for (int c = 0; c < 3; ++c) {
+						hairParams.target[c] = std::clamp(hairParams.target[c] * Clamp(a_values.screenHair[c], 0.25f, 4.0f), 0.0f, 1.0f);
+					}
+				}
+			}
 			const bool customSkin = CustomSkinActor(a_actor);
 			// skin source: the file a part is recoloured from (the original, or the skin set's copy of it)
 			auto setFor = [&](bool a_head) -> std::string {
@@ -1366,7 +1383,9 @@ namespace FMST
 			if (wholeHead) {
 				// whole head: a plain colour change of the head texture
 				// after the face match, so the match does not undo it
-				std::copy_n(seamMult, 3, faceParams.after);
+				for (int c = 0; c < 3; ++c) {
+					faceParams.after[c] *= seamMult[c];
+				}
 				faceParams.afterSaturation = seamSat;
 			}
 			const bool autoNeck = settings.expAutoNeck && a_values.neckAuto && !wholeHead;
@@ -1748,6 +1767,8 @@ namespace FMST
 						st.expAutoNeck = on;
 					} else if (key == "expFullSet") {
 						st.expFullSet = on;
+					} else if (key == "expScreenExact") {
+						st.expScreenExact = on;
 					} else if (key == "skinRoots") {
 						st.skinRoots = val;
 					}
@@ -1769,10 +1790,10 @@ namespace FMST
 			const auto text = std::format(
 				"; FMPostRacemenu settings\n"
 				"raceMenuTakesOver={}\nwinTextureMods={}\nwinCustomSkins={}\n"
-				"expShaderMode={}\nexpMeshSeam={}\nexpAutoNeck={}\nexpFullSet={}\n"
+				"expShaderMode={}\nexpMeshSeam={}\nexpAutoNeck={}\nexpFullSet={}\nexpScreenExact={}\n"
 				"; skin set folders, relative to Data, separated by ;\nskinRoots={}\n",
 				st.raceMenuTakesOver ? 1 : 0, st.winTextureMods ? 1 : 0, st.winCustomSkins ? 1 : 0,
-				st.expShaderMode ? 1 : 0, st.expMeshSeam ? 1 : 0, st.expAutoNeck ? 1 : 0, st.expFullSet ? 1 : 0, st.skinRoots);
+				st.expShaderMode ? 1 : 0, st.expMeshSeam ? 1 : 0, st.expAutoNeck ? 1 : 0, st.expFullSet ? 1 : 0, st.expScreenExact ? 1 : 0, st.skinRoots);
 			if (!SafeFile::Write(SettingsFile(), text, err)) {
 				logger::warn("{}", err);
 			}

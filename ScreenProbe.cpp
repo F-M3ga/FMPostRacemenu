@@ -7,7 +7,7 @@ namespace FMST::Probe
 {
 	namespace
 	{
-		constexpr int kSpots = 2;
+		constexpr int kSpots = 3;
 		constexpr int kBox = 9;  // read a 9 x 9 pixel box around the spot
 
 		struct Spot

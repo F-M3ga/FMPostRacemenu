@@ -93,6 +93,12 @@ namespace FMST::ValuesIO
 			{ "headWarmth", &v.headWarmth, nullptr, nullptr, 0.0f, 3.0f },
 			{ "headRim", &v.headRim, nullptr, nullptr, 0.05f, 3.0f },
 			{ "headLightFromBody", nullptr, &v.headLightFromBody },
+			{ "screenSkinR", &v.screenSkin[0], nullptr, nullptr, 0.25f, 4.0f },
+			{ "screenSkinG", &v.screenSkin[1], nullptr, nullptr, 0.25f, 4.0f },
+			{ "screenSkinB", &v.screenSkin[2], nullptr, nullptr, 0.25f, 4.0f },
+			{ "screenHairR", &v.screenHair[0], nullptr, nullptr, 0.25f, 4.0f },
+			{ "screenHairG", &v.screenHair[1], nullptr, nullptr, 0.25f, 4.0f },
+			{ "screenHairB", &v.screenHair[2], nullptr, nullptr, 0.25f, 4.0f },
 			{ "seamStrength", &v.seamStrength, nullptr, nullptr, 0.0f, 1.0f },
 			{ "headFile", nullptr, nullptr, nullptr, 0.0f, 0.0f, v.headFile, sizeof(v.headFile) },
 		};

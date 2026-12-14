@@ -620,6 +620,29 @@ namespace FMST::UI
 			float x{ 0 }, y{ 0 };
 		};
 		Point g_points[2];
+		struct Calib
+		{
+			Point pt;
+			bool active{ false };
+			RE::FormID id{ 0 };
+			int step{ 0 };
+			int phase{ 0 };  // 0 measure, 1 wait
+			int wait{ 0 };
+			bool requested{ false };
+			int got{ 0 };
+			int gap{ 0 };
+			double sum[3]{};
+			float seen[3]{};
+			bool have{ false };
+			float lastSeen[3]{};
+			float expected[3]{ 1, 1, 1 };
+			int deaf{ 0 };
+			float undo[3]{ 1, 1, 1 };
+			bool canUndo{ false };
+			std::string msg;
+		};
+		Calib g_cal[2];
+		int g_calRunning{ -1 };
 		int g_picking{ -1 };
 		SKSEMenuFramework::Model::WindowInterface* g_pickWindow{ nullptr };
 		float g_seen[2][3]{};
@@ -791,19 +814,29 @@ namespace FMST::UI
 			Begin("##fmprpick", nullptr,
 				ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
 			TextColored(kWarn, g_picking == 0 ? "Click on the NECK, just ABOVE the seam (head side)." :
-			                                    "Click on the BODY, just BELOW the seam.");
+			                   g_picking == 1 ? "Click on the BODY, just BELOW the seam." :
+			                   g_picking == 2 ? "Click on bare SKIN in normal light (no shadow, clothes or hair)." :
+			                                    "Click on the HAIR, on a part in normal light.");
 			TextColored(kGrey, "Right click or Esc cancels. Pick two spots close together, in the same light.");
 			const auto m = GetMousePos();
 			if (auto dl = GetForegroundDrawList()) {
 				ImDrawListManager::AddCircle(dl, m, 9.0f, 0xFF00FFFF, 24, 2.0f);
 				ImDrawListManager::AddCircle(dl, m, 2.0f, 0xFF00FFFF, 8, 2.0f);
-				for (int i = 0; i < 2; ++i) {
+				if (g_picking >= 2 && g_cal[g_picking - 2].pt.set) {
+					ImDrawListManager::AddCircle(dl, ImVec2(g_cal[g_picking - 2].pt.x, g_cal[g_picking - 2].pt.y), 6.0f, 0xFFFF80FF, 16, 2.0f);
+				}
+				for (int i = 0; i < 2 && g_picking < 2; ++i) {
 					if (g_points[i].set) {
 						ImDrawListManager::AddCircle(dl, ImVec2(g_points[i].x, g_points[i].y), 6.0f, i == 0 ? 0xFF4080FF : 0xFF40FF40, 16, 2.0f);
 					}
 				}
 			}
-			if (IsMouseClicked(0)) {
+			if (IsMouseClicked(0) && g_picking >= 2) {
+				auto& c = g_cal[g_picking - 2];
+				c.pt = { true, m.x, m.y };
+				c.msg.clear();
+				EndPick();
+			} else if (IsMouseClicked(0)) {
 				g_points[g_picking] = { true, m.x, m.y };
 				g_haveSeen[g_picking] = false;
 				if (g_points[0].set && g_points[1].set) {
@@ -925,6 +958,210 @@ namespace FMST::UI
 			logger::info("Screen match step {}: neck {:.3f} {:.3f} {:.3f}, body {:.3f} {:.3f} {:.3f} (movement {:.1f} %), head colour now {:.3f} {:.3f} {:.3f}",
 				g_match.step, g_seen[0][0], g_seen[0][1], g_seen[0][2], g_seen[1][0], g_seen[1][1], g_seen[1][2], g_spread * 100.0f,
 				v.seamColor[0], v.seamColor[1], v.seamColor[2]);
+		}
+
+		// ---------------------------------------------------------------- exact colour on screen (experimental)
+		// 0 = skin, 1 = hair. Pick a spot; the mod nudges a multiplier on top of the exact colour until the spot
+		// shows the picked colour on screen (after light and post-processing).
+
+		float* CalTarget(Values& a_v, int a_which) { return a_which == 0 ? a_v.target : a_v.hairTarget; }
+		float* CalMult(Values& a_v, int a_which) { return a_which == 0 ? a_v.screenSkin : a_v.screenHair; }
+
+		void CalMeasure(Calib& a_c)
+		{
+			a_c.got = 0;
+			a_c.gap = 0;
+			std::fill_n(a_c.sum, 3, 0.0);
+			Probe::Request(2, a_c.pt.x, a_c.pt.y);
+		}
+
+		// true when an averaged reading of the spot just finished
+		bool CalAverage(Calib& a_c)
+		{
+			if (Probe::Pending()) {
+				return false;
+			}
+			if (a_c.gap > 0) {
+				if (--a_c.gap == 0) {
+					Probe::Request(2, a_c.pt.x, a_c.pt.y);
+				}
+				return false;
+			}
+			float rgb[3];
+			if (!Probe::Result(2, rgb)) {
+				return true;  // failed: have stays false
+			}
+			for (int k = 0; k < 3; ++k) {
+				a_c.sum[k] += rgb[k];
+			}
+			if (++a_c.got < kSamples) {
+				a_c.gap = 3;
+				return false;
+			}
+			for (int k = 0; k < 3; ++k) {
+				a_c.seen[k] = static_cast<float>(a_c.sum[k] / kSamples);
+			}
+			a_c.have = true;
+			return true;
+		}
+
+		void CalUndo(int a_which)
+		{
+			auto& c = g_cal[a_which];
+			auto v = GetValues(c.id);
+			std::copy_n(c.undo, 3, CalMult(v, a_which));
+			SetValues(c.id, v);
+			Apply(kAllParts);
+		}
+
+		void CalTick()
+		{
+			if (g_calRunning < 0) {
+				return;
+			}
+			const int which = g_calRunning;
+			auto& c = g_cal[which];
+			if (c.phase == 1) {
+				if (++c.wait >= 12 && Tex::Pending() == 0) {
+					c.phase = 0;
+					c.requested = false;
+				}
+				return;
+			}
+			if (!c.requested) {
+				c.have = false;
+				CalMeasure(c);
+				c.requested = true;
+				return;
+			}
+			if (!CalAverage(c)) {
+				return;
+			}
+			auto stop = [&](std::string a_msg) {
+				c.active = false;
+				g_calRunning = -1;
+				c.msg = std::move(a_msg);
+			};
+			if (!c.have) {
+				stop("Stopped: " + (Probe::LastError().empty() ? std::string("the screen could not be read.") : Probe::LastError()));
+				return;
+			}
+			if (GetTarget().id != c.id) {
+				stop("Stopped: another character was selected.");
+				return;
+			}
+			auto v = GetValues(c.id);
+			const float* target = CalTarget(v, which);
+			float* mult = CalMult(v, which);
+			if (c.step > 0) {
+				float follow = 0.0f, want = 0.0f;
+				for (int k = 0; k < 3; ++k) {
+					const float got = std::log(std::max(c.seen[k], 0.002f) / std::max(c.lastSeen[k], 0.002f));
+					const float e = std::log(c.expected[k]);
+					follow += got * e;
+					want += e * e;
+				}
+				c.deaf = (want > 0.0004f && follow < 0.3f * want) ? c.deaf + 1 : 0;
+				if (c.deaf >= 2) {
+					CalUndo(which);
+					stop(which == 0 ? "Stopped and undone: the spot does not change with the skin. Pick a spot clearly on bare skin (no clothes, hair or shadow)." :
+					                  "Stopped and undone: the spot does not change with the hair. Pick a spot clearly on the hair.");
+					return;
+				}
+			}
+			float diff = 0.0f;
+			for (int k = 0; k < 3; ++k) {
+				diff = std::max(diff, std::fabs(c.seen[k] / std::max(target[k], 0.004f) - 1.0f));
+			}
+			if (diff < 0.02f) {
+				stop(std::format("On screen now: {:.0f} {:.0f} {:.0f} ({:.1f} % from the picked colour, {} step(s)).", c.seen[0] * 255, c.seen[1] * 255,
+					c.seen[2] * 255, diff * 100.0f, c.step));
+				logger::info("Screen exact {} done in {} steps: x {:.3f} {:.3f} {:.3f}", which == 0 ? "skin" : "hair", c.step, mult[0], mult[1], mult[2]);
+				return;
+			}
+			if (c.step >= kMaxSteps) {
+				stop(std::format("Stopped after {} steps: still {:.1f} % off (the light may be too strong or too dark there). \"Undo\" puts it back.", c.step, diff * 100.0f));
+				return;
+			}
+			std::copy_n(c.seen, 3, c.lastSeen);
+			for (int k = 0; k < 3; ++k) {
+				const float r = std::clamp(target[k] / std::max(c.seen[k], 0.002f), 0.6f, 1.7f);
+				const float next = std::clamp(mult[k] * std::pow(r, 0.7f), 0.25f, 4.0f);
+				c.expected[k] = next / std::max(mult[k], 0.001f);
+				mult[k] = next;
+			}
+			SetValues(c.id, v);
+			Apply(kAllParts);
+			c.step++;
+			c.phase = 1;
+			c.wait = 0;
+			c.msg = std::format("Step {}: on screen {:.0f} {:.0f} {:.0f}, {:.1f} % off", c.step, c.seen[0] * 255, c.seen[1] * 255, c.seen[2] * 255, diff * 100.0f);
+			logger::info("Screen exact {} step {}: seen {:.3f} {:.3f} {:.3f}, target {:.3f} {:.3f} {:.3f}, multiplier now {:.3f} {:.3f} {:.3f}",
+				which == 0 ? "skin" : "hair", c.step, c.seen[0], c.seen[1], c.seen[2], target[0], target[1], target[2], mult[0], mult[1], mult[2]);
+		}
+
+		// the row under "Exact colour" (skin or hair)
+		bool CalibrateRow(Values& a_v, int a_which)
+		{
+			const auto st = GetSettings();
+			const bool exact = a_which == 0 ? a_v.exactColor : a_v.hairExact;
+			if (!st.expScreenExact || !exact || a_v.mode != kTextureMode) {
+				return false;
+			}
+			auto& c = g_cal[a_which];
+			const auto target = GetTarget();
+			bool changed = false;
+			PushID(a_which == 0 ? "calskin" : "calhair");
+			Text("Exact on screen (experimental)");
+			Tip("The exact colour is the colour before light. This makes a spot on screen show the picked colour, after light, "
+				"subsurface, gloss and Open Shaders / ENB. Pick a spot in normal light; the result fits that kind of light best.");
+			if (Button(c.pt.set ? "Pick spot again" : (a_which == 0 ? "Pick a skin spot" : "Pick a hair spot"))) {
+				StartPick(2 + a_which);
+			}
+			SameLine();
+			BeginDisabled(!c.pt.set || g_calRunning >= 0);
+			if (Button("Calibrate")) {
+				const auto& v = a_v;
+				c.active = true;
+				c.id = target.id;
+				c.step = 0;
+				c.phase = 0;
+				c.requested = false;
+				c.deaf = 0;
+				std::copy_n(a_which == 0 ? v.screenSkin : v.screenHair, 3, c.undo);
+				c.canUndo = true;
+				c.msg = "Calibrating...";
+				g_calRunning = a_which;
+			}
+			EndDisabled();
+			if (g_calRunning == a_which) {
+				SameLine();
+				if (Button("Stop")) {
+					g_calRunning = -1;
+					c.active = false;
+					c.msg = "Stopped.";
+				}
+			} else if (c.canUndo && c.id == target.id) {
+				SameLine();
+				if (Button("Undo")) {
+					CalUndo(a_which);
+					c.canUndo = false;
+					c.msg = "Back to before the calibration.";
+				}
+			}
+			SameLine();
+			if (Button("Reset")) {
+				std::fill_n(CalMult(a_v, a_which), 3, 1.0f);
+				changed = true;
+				c.msg.clear();
+			}
+			const float* m = CalMult(a_v, a_which);
+			TextColored(kGrey, "Screen correction: x %.2f %.2f %.2f", m[0], m[1], m[2]);
+			if (!c.msg.empty()) {
+				TextWrapped("%s", c.msg.c_str());
+			}
+			PopID();
+			return changed;
 		}
 
 		void Swatch(const char* a_id, const float a_rgb[3])
@@ -1188,6 +1425,7 @@ namespace FMST::UI
 				}
 
 				changed |= ColourControls(v, SkinRef(v), "Skin");
+				changed |= CalibrateRow(v, 0);
 				changed |= Slider("Opacity", "##opacity", &v.opacity, 0.0f, 1.0f, "1 = the full new colour, 0 = original.");
 				changed |= Checkbox("Include schlong / genitals (futa)", &v.genitals);
 				Tip("Also recolour schlong / genital meshes (SOS, TNG, SPS ...), so they match the body.");
@@ -1287,6 +1525,7 @@ namespace FMST::UI
 					SameLine();
 					changed |= Checkbox("Beard follows the hair", &v.beardFollow);
 					changed |= ColourControls(v, HairRef(v), "Hair");
+					changed |= CalibrateRow(v, 1);
 					changed |= Slider("Hair opacity", "##hairopacity", &v.hairOpacity, 0.0f, 1.0f, "1 = the full new hair colour, 0 = original.");
 					if (v.mode == kTextureMode && CollapsingHeader("Hair texture (contrast, smooth / sharp)")) {
 						changed |= TextureDetail(&v.hairContrast, &v.hairSaturation, &v.hairDetail, &v.hairDetailSize, "hair");
@@ -1387,6 +1626,9 @@ namespace FMST::UI
 			Tip("The neck blend follows the real seam between head and body (read from the meshes) instead of the texture edge.");
 			stChanged |= Checkbox("Auto neck match", &st.expAutoNeck);
 			Tip("Shows \"Auto neck match\" in the Head settings: measures both sides of the real seam and evens them out.");
+			stChanged |= Checkbox("Exact colour on screen", &st.expScreenExact);
+			Tip("Under Exact colour (skin and hair): pick a spot and calibrate, so the spot shows the picked colour on screen, "
+				"after light and post-processing.");
 			stChanged |= Checkbox("Skin sets bring their maps", &st.expFullSet);
 			Tip("A skin set also replaces the normal (_msn), specular (_s) and subsurface (_sk) maps and the face detail map, "
 				"when the set has them. Each map uses a texture slot.");
@@ -1445,6 +1687,7 @@ namespace FMST::UI
 				g_tick++;
 				Probe::Tick(io->DisplaySize.x, io->DisplaySize.y);
 				MatchTick();
+				CalTick();
 			}
 			if (RaceMenuOpen()) {
 				TextColored(kWarn, "RaceMenu is open: the player is left to RaceMenu.");
