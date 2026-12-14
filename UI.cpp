@@ -575,21 +575,32 @@ namespace FMST::UI
 
 		// ---------------------------------------------------------------- neck seam tab
 		// fine slider with - / + buttons (0.5 % steps)
+		// << / >> = 5 %, - / + = 0.5 %; the slider is logarithmic so 0.5 and 2 are the same distance from 1
 		bool Fine(const char* a_label, const char* a_id, float* a_v, float a_lo, float a_hi, const char* a_tip, float a_step = 0.005f)
 		{
 			bool changed = false;
 			Text("%s", a_label);
 			PushID(a_id);
+			if (SmallButton("<<")) {
+				*a_v = std::max(a_lo, *a_v - a_step * 10.0f);
+				changed = true;
+			}
+			SameLine();
 			if (SmallButton("-")) {
 				*a_v = std::max(a_lo, *a_v - a_step);
 				changed = true;
 			}
 			SameLine();
-			SetNextItemWidth(-60.0f);
-			changed |= SliderFloat("##v", a_v, a_lo, a_hi, "%.3f");
+			SetNextItemWidth(-95.0f);
+			changed |= SliderFloat("##v", a_v, a_lo, a_hi, "%.3f", a_lo > 0.0f ? ImGuiSliderFlags_Logarithmic : 0);
 			SameLine();
 			if (SmallButton("+")) {
 				*a_v = std::min(a_hi, *a_v + a_step);
+				changed = true;
+			}
+			SameLine();
+			if (SmallButton(">>")) {
+				*a_v = std::min(a_hi, *a_v + a_step * 10.0f);
 				changed = true;
 			}
 			SameLine();
@@ -627,7 +638,7 @@ namespace FMST::UI
 			RE::FormID id{ 0 };
 		};
 		MatchRun g_match;
-		constexpr int kMaxSteps = 12;
+		constexpr int kMaxSteps = 16;
 
 		void Measure()
 		{
@@ -784,9 +795,9 @@ namespace FMST::UI
 			auto v = GetValues(target.id);
 			bool limited = false;
 			for (int c = 0; c < 3; ++c) {
-				const float r = std::clamp(g_seen[1][c] / std::max(g_seen[0][c], 0.002f), 0.85f, 1.18f);
+				const float r = std::clamp(g_seen[1][c] / std::max(g_seen[0][c], 0.002f), 0.6f, 1.7f);
 				const float next = v.seamColor[c] * std::pow(r, 0.85f);
-				v.seamColor[c] = std::clamp(next, 0.7f, 1.4f);
+				v.seamColor[c] = std::clamp(next, 0.25f, 4.0f);
 				limited |= next != v.seamColor[c];
 			}
 			v.seamStrength = 1.0f;
@@ -796,6 +807,9 @@ namespace FMST::UI
 			g_match.phase = 1;
 			g_match.wait = 0;
 			g_matchMessage = std::format("Step {}: difference {:.1f} %{}", g_match.step, diff * 100.0f, limited ? " (at the limit)" : "");
+			logger::info("Screen match step {}: neck {:.3f} {:.3f} {:.3f}, body {:.3f} {:.3f} {:.3f}, head colour now {:.3f} {:.3f} {:.3f}",
+				g_match.step, g_seen[0][0], g_seen[0][1], g_seen[0][2], g_seen[1][0], g_seen[1][1], g_seen[1][2],
+				v.seamColor[0], v.seamColor[1], v.seamColor[2]);
 		}
 
 		void Swatch(const char* a_id, const float a_rgb[3])
@@ -817,6 +831,17 @@ namespace FMST::UI
 			}
 			const auto st = GetSettings();
 			Text("Character: %s", target.name.c_str());
+			if (auto assigned = AssignedPreset(target)) {
+				TextColored(kWarn, "This character uses preset \"%s\": changes here are lost after loading unless you save them to it.", assigned->c_str());
+				SameLine();
+				if (SmallButton("Save to preset")) {
+					Presets::Save(*assigned, GetValues(target.id), g_presetMessage);
+					RefreshPresets();
+				}
+				if (!g_presetMessage.empty()) {
+					TextColored(kGrey, "%s", g_presetMessage.c_str());
+				}
+			}
 			bool changed = false;
 
 			SeparatorText("Where");
@@ -842,15 +867,26 @@ namespace FMST::UI
 			}
 
 			SeparatorText("Head against the body");
-			changed |= Fine("Red", "##sr", &v.seamColor[0], 0.7f, 1.4f, "The head's red against the body. - / + = 0.5 %.");
-			changed |= Fine("Green", "##sg", &v.seamColor[1], 0.7f, 1.4f, "The head's green against the body.");
-			changed |= Fine("Blue", "##sb", &v.seamColor[2], 0.7f, 1.4f, "The head's blue against the body.");
-			changed |= Fine("Brightness", "##stone", &v.neckTone, 0.8f, 1.2f, "The head lighter or darker against the body.");
-			changed |= Fine("Saturation", "##ssat", &v.seamSaturation, 0.7f, 1.3f, "The head more or less colourful against the body.");
+			changed |= Fine("Red", "##sr", &v.seamColor[0], 0.25f, 4.0f, "The head's red against the body. - / + = 0.5 %, << / >> = 5 %. Ctrl+click to type a value.");
+			changed |= Fine("Green", "##sg", &v.seamColor[1], 0.25f, 4.0f, "The head's green against the body.");
+			changed |= Fine("Blue", "##sb", &v.seamColor[2], 0.25f, 4.0f, "The head's blue against the body.");
+			changed |= Fine("Brightness", "##stone", &v.neckTone, 0.25f, 4.0f, "The head lighter or darker against the body (0.25 = a quarter, 4 = four times).");
+			changed |= Fine("Saturation", "##ssat", &v.seamSaturation, 0.0f, 2.5f, "The head more or less colourful against the body (0 = grey).");
 			changed |= Fine("Strength", "##sstr", &v.seamStrength, 0.0f, 1.0f, "How much of the changes above is used: 0 = none, 1 = all.");
 			if (std::fabs(v.neckWarmth) > 0.001f) {
 				changed |= Fine("Warmth (old)", "##swarm", &v.neckWarmth, -1.0f, 1.0f, "From 0.3; set it to 0 and use red / blue instead.", 0.02f);
 			}
+
+			SeparatorText("Head light against the body");
+			TextColored(kGrey, "On dark skin, gloss and subsurface show more than the texture colour: a light difference is a seam too.");
+			changed |= Checkbox("Head gets the body's light", &v.headLightFromBody);
+			Tip("The head gets exactly the same subsurface, rim light, gloss and shine values as the body "
+				"(they start from different values in the game, so the same slider gives a different result).");
+			if (!v.headLightFromBody) {
+				changed |= Fine("Head subsurface", "##hwarm", &v.headWarmth, 0.0f, 3.0f, "The head's warm glow against the body's (Light on the skin > Subsurface).", 0.01f);
+				changed |= Fine("Head rim light", "##hrim", &v.headRim, 0.05f, 3.0f, "The head's rim light against the body's.", 0.01f);
+			}
+			changed |= Fine("Head gloss", "##hgloss", &v.headGloss, 0.0f, 3.0f, "The head's shine against the body's.", 0.01f);
 
 			SeparatorText("Advanced auto (what you see on screen)");
 			TextColored(kGrey, "Hold still (Photo Mode helps). Pick a spot just above and just below the seam, close together, in the same light.");
@@ -924,6 +960,9 @@ namespace FMST::UI
 				v.neckWarmth = 0.0f;
 				v.seamSaturation = 1.0f;
 				v.seamStrength = 1.0f;
+				v.headWarmth = 1.0f;
+				v.headRim = 1.0f;
+				v.headLightFromBody = false;
 				SetValues(target.id, v);
 				Apply(kAllParts);
 			}

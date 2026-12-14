@@ -879,7 +879,7 @@ namespace FMST::Tex
 					}
 				}
 				for (int c = 0; c < 3; ++c) {
-					neck[c] = std::pow(std::clamp(m[c], 0.3f, 3.0f), seam.exponent);
+					neck[c] = std::pow(std::clamp(m[c], 0.2f, 5.0f), seam.exponent);
 				}
 				logger::info("Neck seam {}: x {:.2f} {:.2f} {:.2f}, {}", a_job.path, neck[0], neck[1], neck[2],
 					seam.uv.empty() ? (seam.fromBottom ? "bottom edge" : "top edge") : std::format("{} mesh seam points", seam.uv.size() / 2));

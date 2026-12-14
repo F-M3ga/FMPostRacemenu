@@ -115,6 +115,11 @@ namespace FMST
 		float seamSaturation{ 1.0f };
 		float seamStrength{ 1.0f };           // 0 = no seam change, 1 = full
 		char headFile[260]{};                 // head texture chosen by path (Data relative, or a full path); wins over sets
+
+		// 0.5: head light against the body
+		float headWarmth{ 1.0f };        // subsurface (warm glow) of the head x the skin's
+		float headRim{ 1.0f };           // rim light of the head x the skin's
+		bool headLightFromBody{ false };  // the head gets exactly the body's light values (subsurface, rim, gloss, shine)
 	};
 
 	// mod-wide settings (Data\SKSE\Plugins\FMPostRacemenu\Settings.ini)

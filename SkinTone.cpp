@@ -263,9 +263,11 @@ namespace FMST
 			a_mat->specularColor.red = Clamp(a_orig.specularColor.red * a_v.glossColor[0], 0.0f, 2.0f);
 			a_mat->specularColor.green = Clamp(a_orig.specularColor.green * a_v.glossColor[1], 0.0f, 2.0f);
 			a_mat->specularColor.blue = Clamp(a_orig.specularColor.blue * a_v.glossColor[2], 0.0f, 2.0f);
-			a_mat->subSurfaceLightRolloff = a_orig.rolloff * Clamp(a_v.warmth, 0.0f, 2.0f);
+			const float warmth = Clamp(a_v.warmth, 0.0f, 2.0f) * (a_face ? Clamp(a_v.headWarmth, 0.0f, 3.0f) : 1.0f);
+			const float rim = Clamp(a_v.rim, 0.05f, 2.0f) * (a_face ? Clamp(a_v.headRim, 0.05f, 3.0f) : 1.0f);
+			a_mat->subSurfaceLightRolloff = a_orig.rolloff * warmth;
 			// a higher rim power gives a thinner rim, so less rim light = a higher power
-			a_mat->rimLightPower = a_orig.rim / Clamp(a_v.rim, 0.05f, 2.0f);
+			a_mat->rimLightPower = a_orig.rim / rim;
 			// gloss follows smoothness (texture mode): smooth skin gets a softer, bigger shine, sharp skin a
 			// smaller, crisper one
 			float shine = Clamp(a_v.shineSize, 0.1f, 4.0f);
@@ -283,8 +285,8 @@ namespace FMST
 				a_orig.fSpecColor[c] = a_v.glossColor[c];
 			}
 			a_orig.fSpec = gloss;
-			a_orig.fRolloff = Clamp(a_v.warmth, 0.0f, 2.0f);
-			a_orig.fRim = 1.0f / Clamp(a_v.rim, 0.05f, 2.0f);
+			a_orig.fRolloff = warmth;
+			a_orig.fRim = 1.0f / rim;
 			a_orig.fPower = 1.0f / shine;
 
 			a_orig.lastSpecColor = a_mat->specularColor;
@@ -532,6 +534,25 @@ namespace FMST
 			return name.starts_with('[') && name.find("Ovl") != std::string_view::npos;
 		}
 
+		bool OverlayTexture(MatBase* a_mat)
+		{
+			const char* p = nullptr;
+			if (a_mat->diffuseTexture && !a_mat->diffuseTexture->name.empty() && !Tex::IsSlotTexture(a_mat->diffuseTexture.get())) {
+				p = a_mat->diffuseTexture->name.c_str();
+			} else if (a_mat->textureSet) {
+				p = a_mat->textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse);
+			}
+			if (!p) {
+				return false;
+			}
+			std::string s(p);
+			std::ranges::transform(s, s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			std::ranges::replace(s, '/', '\\');
+			return s.find("\\overlays\\") != std::string::npos || s.find("\\overlay\\") != std::string::npos ||
+			       s.find("exmakeup") != std::string::npos || s.find("\\tattoos\\") != std::string::npos ||
+			       s.find("slavetats") != std::string::npos;
+		}
+
 		bool IsGenital(RE::BSGeometry* a_geom, RE::BSLightingShaderProperty* a_lsp)
 		{
 			if (GenitalWord(a_geom->name.c_str())) {
@@ -600,6 +621,9 @@ namespace FMST
 					auto lsp = netimmerse_cast<RE::BSLightingShaderProperty*>(geom->GetGeometryRuntimeData().shaderProperty.get());
 					if (!lsp || !lsp->material) {
 						return;
+					}
+					if (OverlayTexture(static_cast<MatBase*>(lsp->material))) {
+						return;  // overlays from other menus (Body Change NG, exmakeup ...): moles, freckles, paint
 					}
 					const auto feature = static_cast<MatBase*>(lsp->material)->GetFeature();
 					auto it = a_originals.find(lsp);
@@ -1189,6 +1213,21 @@ namespace FMST
 		{
 			const auto who = NameOf(a_actor);
 			auto& originals = g_originals[a_actor->GetFormID()];
+			// overlays changed by an older version: give them their own look back
+			{
+				std::vector<RE::BSLightingShaderProperty*> overlays;
+				for (auto& [lsp, orig] : originals) {
+					if (orig.ours && lsp->material == orig.ours && OverlayTexture(static_cast<MatBase*>(orig.ours))) {
+						overlays.push_back(lsp);
+					}
+				}
+				for (auto lsp : overlays) {
+					RestoreOne(originals, lsp);
+				}
+				if (!overlays.empty()) {
+					logger::info("{}: {} overlay part(s) (moles, freckles, paint ...) given their own look back", who, overlays.size());
+				}
+			}
 			auto skins = FindSkins(a_actor, originals);
 			Prune(originals, skins);
 
@@ -1310,15 +1349,15 @@ namespace FMST
 			float seamMult[3];
 			float seamSat;
 			{
-				const float tone = Clamp(a_values.neckTone, 0.7f, 1.3f);
+				const float tone = Clamp(a_values.neckTone, 0.25f, 4.0f);
 				const float warm = Clamp(a_values.neckWarmth, -1.0f, 1.0f) * 0.08f;
 				const float strength = Clamp(a_values.seamStrength, 0.0f, 1.0f);
 				const float w[3]{ 1.0f + warm, 1.0f, 1.0f - warm };
 				for (int c = 0; c < 3; ++c) {
-					const float m = tone * w[c] * Clamp(a_values.seamColor[c], 0.7f, 1.4f);
+					const float m = tone * w[c] * Clamp(a_values.seamColor[c], 0.25f, 4.0f);
 					seamMult[c] = 1.0f + (m - 1.0f) * strength;
 				}
-				seamSat = 1.0f + (Clamp(a_values.seamSaturation, 0.7f, 1.3f) - 1.0f) * strength;
+				seamSat = 1.0f + (Clamp(a_values.seamSaturation, 0.0f, 2.5f) - 1.0f) * strength;
 				std::copy_n(seamMult, 3, seamBase.mult);
 				seamBase.saturation = seamSat;
 				seamBase.width = Clamp(a_values.neckHeight, 0.02f, 0.6f);
@@ -1578,6 +1617,27 @@ namespace FMST
 			if (body == 0 && face == 0 && hair == 0) {
 				SetStatus(std::format("{}: no texture could be changed. {}", name, Tex::LastError()));
 			} else {
+				// the head gets exactly the body's light (subsurface, rim, gloss, shine): light differences show as a seam too
+				if (a_values.headLightFromBody && headSkin && mainBody) {
+					auto bm = static_cast<MatBase*>(mainBody->lsp->material);
+					auto hm = static_cast<MatBase*>(headSkin->lsp->material);
+					auto hit = originals.find(headSkin->lsp);
+					if (bm && hm && hit != originals.end() && hm == hit->second.ours) {
+						hm->subSurfaceLightRolloff = bm->subSurfaceLightRolloff;
+						hm->rimLightPower = bm->rimLightPower;
+						hm->specularColorScale = bm->specularColorScale * Clamp(a_values.headGloss, 0.0f, 3.0f);
+						hm->specularPower = bm->specularPower;
+						hm->specularColor = bm->specularColor;
+						auto& ho = hit->second;
+						ho.lastRolloff = hm->subSurfaceLightRolloff;
+						ho.lastRim = hm->rimLightPower;
+						ho.lastSpecScale = hm->specularColorScale;
+						ho.lastPower = hm->specularPower;
+						ho.lastSpecColor = hm->specularColor;
+						logger::info("{}: head light = body light (subsurface {:.2f}, rim {:.2f}, gloss {:.2f}, shine {:.1f})", name,
+							hm->subSurfaceLightRolloff, hm->rimLightPower, hm->specularColorScale, hm->specularPower);
+					}
+				}
 				SetStatus(std::format("{}: texture mode on {} body parts, {} face parts and {} hair parts{}{}{}{}.", name, body, face, hair,
 					failed > 0 ? std::format(", {} skipped", failed) : std::string{},
 					face > 0 && a_values.autoMatch && bestScore >= 0 ? ", face matched to body" : "",

@@ -33,6 +33,17 @@ Everything with the game's hair shader: hair, brows, beards, wigs (also SMP hair
   Found by the mesh, node or texture name ("brow", "beard", "mustache", ...).
 - **Apply hair** changes only the hair. Presets, Keep and My look include the hair.
 
+## 0.5
+
+- Neck seam: much bigger ranges (red / green / blue / brightness 0.25 – 4, saturation 0 – 2.5), << / >> = 5 % steps,
+  - / + = 0.5 %, logarithmic sliders; the screen match can go that far too (16 steps, bigger steps).
+- Head light against the body: "Head gets the body's light" copies the body's subsurface, rim light, gloss and shine
+  onto the head; or set head subsurface / rim / gloss yourself. On dark skin with strong gloss and subsurface, a light
+  difference is a big part of the seam.
+- Overlays from other menus (Body Change NG / exmakeup moles, freckles, paint, tattoos) are no longer recoloured;
+  ones changed by an older version get their own look back.
+- Warning + "Save to preset" in the Neck seam tab when the character uses an assigned preset.
+
 ## 0.4
 
 **Neck seam tab.** Its own tab next to PostPreset (texture mode):
