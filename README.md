@@ -33,6 +33,14 @@ Everything with the game's hair shader: hair, brows, beards, wigs (also SMP hair
   Found by the mesh, node or texture name ("brow", "beard", "mustache", ...).
 - **Apply hair** changes only the hair. Presets, Keep and My look include the hair.
 
+## 0.5.1
+
+- Fix: the face match ("Match face to body") undid every Neck seam change of the whole head, so the screen Match kept
+  pushing the head colour up (to about 2x) without effect. The head change now comes after the face match.
+- Screen Match: every measurement is the average of 6 readings a few frames apart (hair, breathing and idles move);
+  it shows how much the spots moved; it checks that the neck spot follows each change, and stops and undoes the match
+  when it does not (the spot is on the body or under hair); "Undo match" puts the values back.
+
 ## 0.5
 
 - Neck seam: much bigger ranges (red / green / blue / brightness 0.25 – 4, saturation 0 – 2.5), << / >> = 5 % steps,

@@ -1365,10 +1365,9 @@ namespace FMST
 			const bool wholeHead = a_values.seamScope == 0;
 			if (wholeHead) {
 				// whole head: a plain colour change of the head texture
-				for (int c = 0; c < 3; ++c) {
-					faceParams.color[c] *= seamMult[c];
-				}
-				faceParams.saturation *= seamSat;
+				// after the face match, so the match does not undo it
+				std::copy_n(seamMult, 3, faceParams.after);
+				faceParams.afterSaturation = seamSat;
 			}
 			const bool autoNeck = settings.expAutoNeck && a_values.neckAuto && !wholeHead;
 			const float share = a_values.neckHead && a_values.neckBody ? 0.5f : a_values.neckHead ? 1.0f : 0.0f;

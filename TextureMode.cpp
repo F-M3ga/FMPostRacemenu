@@ -652,6 +652,14 @@ namespace FMST::Tex
 					}
 				}
 			}
+			for (int c = 0; c < 3; ++c) {
+				params.color[c] *= params.after[c];
+			}
+			params.saturation *= params.afterSaturation;
+			if (a_log && (params.after[0] != 1.0f || params.after[1] != 1.0f || params.after[2] != 1.0f || params.afterSaturation != 1.0f)) {
+				logger::info("Head against the body {}: x {:.3f} {:.3f} {:.3f}, saturation x {:.3f}", a_path, params.after[0], params.after[1],
+					params.after[2], params.afterSaturation);
+			}
 			return params;
 		}
 

@@ -29,7 +29,10 @@ namespace FMST::Tex
 		// than the texture's average. Works on very dark or black hair textures (the shape is in the alpha).
 		bool dye{ false };
 
-		bool copy{ false };  // no colour work at all: the texture is shown as it is (skin set normal / specular maps)
+		bool copy{ false };
+		// applied after the face match, so the match can not undo it (neck seam tab, whole head)
+		float after[3]{ 1.0f, 1.0f, 1.0f };
+		float afterSaturation{ 1.0f };  // no colour work at all: the texture is shown as it is (skin set normal / specular maps)
 
 		float detail{ 0.0f };      // -1 smooth (blur) .. 1 sharp, after the recolour
 		float detailSize{ 1.0f };  // the size of the details it works on (1 = pores and small spots)

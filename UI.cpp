@@ -636,9 +636,81 @@ namespace FMST::UI
 			bool requested{ false };
 			int wait{ 0 };
 			RE::FormID id{ 0 };
+			// for the response check and undo
+			float startColor[3]{ 1, 1, 1 };
+			float lastNeck[3]{};
+			float expected[3]{ 1, 1, 1 };  // how the neck should change after the last step
+			int deaf{ 0 };                 // steps in a row where the neck did not follow
 		};
 		MatchRun g_match;
 		constexpr int kMaxSteps = 16;
+		constexpr int kSamples = 6;  // readings per measurement, averaged (hair, breathing and idles move)
+
+		// averaged measurement of both spots
+		struct Avg
+		{
+			bool active{ false };
+			int got{ 0 };
+			double sum[2][3]{};
+			float lo[2]{ 9, 9 }, hi[2]{ 0, 0 };  // brightness spread, to see movement
+			int gap{ 0 };
+		};
+		Avg g_avg;
+		float g_spread{ 0.0f };
+		bool g_haveUndo{ false };
+		float g_undoColor[3]{ 1, 1, 1 };
+		RE::FormID g_undoId{ 0 };
+
+		void Measure();
+
+		void StartAverage()
+		{
+			g_avg = Avg{};
+			g_avg.active = true;
+			Measure();
+		}
+
+		// true when an averaged measurement just finished
+		bool TickAverage()
+		{
+			if (!g_avg.active || Probe::Pending()) {
+				return false;
+			}
+			if (g_avg.gap > 0) {
+				if (--g_avg.gap == 0) {
+					Measure();
+				}
+				return false;
+			}
+			float rgb[2][3];
+			if (!Probe::Result(0, rgb[0]) || !Probe::Result(1, rgb[1])) {
+				g_avg.active = false;
+				g_haveSeen[0] = g_haveSeen[1] = false;
+				return true;
+			}
+			for (int i = 0; i < 2; ++i) {
+				for (int c = 0; c < 3; ++c) {
+					g_avg.sum[i][c] += rgb[i][c];
+				}
+				const float l = 0.3f * rgb[i][0] + 0.59f * rgb[i][1] + 0.11f * rgb[i][2];
+				g_avg.lo[i] = std::min(g_avg.lo[i], l);
+				g_avg.hi[i] = std::max(g_avg.hi[i], l);
+			}
+			if (++g_avg.got < kSamples) {
+				g_avg.gap = 3;  // a few frames apart
+				return false;
+			}
+			g_avg.active = false;
+			g_spread = 0.0f;
+			for (int i = 0; i < 2; ++i) {
+				for (int c = 0; c < 3; ++c) {
+					g_seen[i][c] = static_cast<float>(g_avg.sum[i][c] / kSamples);
+				}
+				g_haveSeen[i] = true;
+				g_spread = std::max(g_spread, (g_avg.hi[i] - g_avg.lo[i]) / std::max(g_avg.hi[i], 0.01f));
+			}
+			return true;
+		}
 
 		void Measure()
 		{
@@ -733,8 +805,12 @@ namespace FMST::UI
 			}
 			if (IsMouseClicked(0)) {
 				g_points[g_picking] = { true, m.x, m.y };
-				Probe::Request(g_picking, m.x, m.y);
 				g_haveSeen[g_picking] = false;
+				if (g_points[0].set && g_points[1].set) {
+					StartAverage();
+				} else {
+					Probe::Request(g_picking, m.x, m.y);
+				}
 				g_matchMessage.clear();
 				EndPick();
 			} else if (IsMouseClicked(1) || IsKeyPressed(ImGuiKey_Escape, false)) {
@@ -743,9 +819,22 @@ namespace FMST::UI
 			End();
 		}
 
+		void UndoMatch(const char* a_why)
+		{
+			if (!g_haveUndo) {
+				return;
+			}
+			auto v = GetValues(g_undoId);
+			std::copy_n(g_undoColor, 3, v.seamColor);
+			SetValues(g_undoId, v);
+			Apply(kAllParts);
+			logger::info("Screen match undone: {}", a_why);
+		}
+
 		// one step of the closed loop: measure what the player sees, nudge the head, wait, again
 		void MatchTick()
 		{
+			const bool measured = TickAverage();
 			if (!g_match.active) {
 				return;
 			}
@@ -756,49 +845,74 @@ namespace FMST::UI
 				return;
 			}
 			if (g_match.phase == 1) {
-				if (++g_match.wait >= 10 && Tex::Pending() == 0) {
+				if (++g_match.wait >= 12 && Tex::Pending() == 0) {
 					g_match.phase = 0;
 					g_match.requested = false;
 				}
 				return;
 			}
 			if (!g_match.requested) {
-				Measure();
+				StartAverage();
 				g_match.requested = true;
 				return;
 			}
-			if (Probe::Pending()) {
+			if (!measured) {
 				return;
 			}
-			if (!Probe::LastError().empty()) {
+			if (!Probe::LastError().empty() || !g_haveSeen[0] || !g_haveSeen[1]) {
 				g_match.active = false;
-				g_matchMessage = "Stopped: " + Probe::LastError();
+				g_matchMessage = "Stopped: " + (Probe::LastError().empty() ? std::string("the screen could not be read.") : Probe::LastError());
 				return;
 			}
-			ReadSeen();
-			if (!g_haveSeen[0] || !g_haveSeen[1]) {
-				g_match.active = false;
-				g_matchMessage = "Stopped: the screen could not be read.";
-				return;
+			auto v = GetValues(target.id);
+
+			// did the neck follow the last change? if not, the neck spot is not on the head (or something else
+			// overrides the head), and pushing further only makes it worse
+			if (g_match.step > 0) {
+				float follow = 0.0f, want = 0.0f;
+				for (int c = 0; c < 3; ++c) {
+					const float got = std::log(std::max(g_seen[0][c], 0.002f) / std::max(g_match.lastNeck[c], 0.002f));
+					const float exp = std::log(g_match.expected[c]);
+					follow += got * exp;
+					want += exp * exp;
+				}
+				if (want > 0.0004f && follow < 0.3f * want) {
+					g_match.deaf++;
+				} else {
+					g_match.deaf = 0;
+				}
+				if (g_match.deaf >= 2) {
+					g_match.active = false;
+					UndoMatch("the neck spot did not follow");
+					g_matchMessage = "Stopped and undone: the neck spot does not change when the head changes. Pick the neck spot a bit higher "
+					                 "(clearly on the head, not on the body), and keep hair out of the spots.";
+					return;
+				}
 			}
+
 			const float diff = Diff();
-			if (diff < 0.01f) {
+			const float goal = std::max(0.012f, g_spread * 0.5f);
+			if (diff < goal) {
 				g_match.active = false;
 				g_matchMessage = std::format("Matched in {} step(s): difference {:.1f} %.", g_match.step, diff * 100.0f);
+				logger::info("Screen match done: {:.1f} % after {} steps, head colour {:.3f} {:.3f} {:.3f}", diff * 100.0f, g_match.step,
+					v.seamColor[0], v.seamColor[1], v.seamColor[2]);
 				return;
 			}
 			if (g_match.step >= kMaxSteps) {
 				g_match.active = false;
-				g_matchMessage = std::format("Stopped after {} steps: difference still {:.1f} %. Check that both spots are in the same light.", g_match.step, diff * 100.0f);
+				g_matchMessage = std::format("Stopped after {} steps: difference still {:.1f} %. \"Undo match\" puts the values back.", g_match.step, diff * 100.0f);
 				return;
 			}
-			auto v = GetValues(target.id);
+			std::copy_n(g_seen[0], 3, g_match.lastNeck);
 			bool limited = false;
 			for (int c = 0; c < 3; ++c) {
-				const float r = std::clamp(g_seen[1][c] / std::max(g_seen[0][c], 0.002f), 0.6f, 1.7f);
-				const float next = v.seamColor[c] * std::pow(r, 0.85f);
-				v.seamColor[c] = std::clamp(next, 0.25f, 4.0f);
-				limited |= next != v.seamColor[c];
+				const float r = std::clamp(g_seen[1][c] / std::max(g_seen[0][c], 0.002f), 0.7f, 1.4f);
+				const float step = std::pow(r, 0.7f);
+				const float next = std::clamp(v.seamColor[c] * step, 0.25f, 4.0f);
+				limited |= next != v.seamColor[c] * step;
+				g_match.expected[c] = next / std::max(v.seamColor[c], 0.001f);
+				v.seamColor[c] = next;
 			}
 			v.seamStrength = 1.0f;
 			SetValues(target.id, v);
@@ -806,9 +920,10 @@ namespace FMST::UI
 			g_match.step++;
 			g_match.phase = 1;
 			g_match.wait = 0;
-			g_matchMessage = std::format("Step {}: difference {:.1f} %{}", g_match.step, diff * 100.0f, limited ? " (at the limit)" : "");
-			logger::info("Screen match step {}: neck {:.3f} {:.3f} {:.3f}, body {:.3f} {:.3f} {:.3f}, head colour now {:.3f} {:.3f} {:.3f}",
-				g_match.step, g_seen[0][0], g_seen[0][1], g_seen[0][2], g_seen[1][0], g_seen[1][1], g_seen[1][2],
+			g_matchMessage = std::format("Step {}: difference {:.1f} %{}{}", g_match.step, diff * 100.0f, limited ? " (at the limit)" : "",
+				g_spread > 0.04f ? " - the spots move, hold still" : "");
+			logger::info("Screen match step {}: neck {:.3f} {:.3f} {:.3f}, body {:.3f} {:.3f} {:.3f} (movement {:.1f} %), head colour now {:.3f} {:.3f} {:.3f}",
+				g_match.step, g_seen[0][0], g_seen[0][1], g_seen[0][2], g_seen[1][0], g_seen[1][1], g_seen[1][2], g_spread * 100.0f,
 				v.seamColor[0], v.seamColor[1], v.seamColor[2]);
 		}
 
@@ -900,15 +1015,33 @@ namespace FMST::UI
 			SameLine();
 			BeginDisabled(!g_points[0].set || !g_points[1].set || g_match.active);
 			if (Button("Measure")) {
-				Measure();
+				StartAverage();
 				g_matchMessage.clear();
 			}
 			SameLine();
 			if (Button("Match")) {
-				g_match = MatchRun{ true, 0, 0, false, 0, target.id };
-				g_matchMessage = "Matching...";
+				g_match = MatchRun{};
+				g_match.active = true;
+				g_match.id = target.id;
+				std::copy_n(v.seamColor, 3, g_match.startColor);
+				std::copy_n(v.seamColor, 3, g_undoColor);
+				g_undoId = target.id;
+				g_haveUndo = true;
+				if (v.autoMatch && v.seamScope == 0) {
+					g_matchMessage = "Matching... (the face match stays on; the head change comes on top of it)";
+				} else {
+					g_matchMessage = "Matching...";
+				}
 			}
 			EndDisabled();
+			if (g_haveUndo && g_undoId == target.id && !g_match.active) {
+				SameLine();
+				if (Button("Undo match")) {
+					UndoMatch("undo button");
+					g_haveUndo = false;
+					g_matchMessage = "The head colour is back to what it was before the match.";
+				}
+			}
 			if (g_match.active) {
 				SameLine();
 				if (Button("Stop")) {
@@ -916,8 +1049,8 @@ namespace FMST::UI
 					g_matchMessage = "Stopped.";
 				}
 			}
-			if (!g_match.active && Measured()) {
-				ReadSeen();
+			if (g_avg.active) {
+				TextColored(kGrey, "Measuring... (%d / %d)", g_avg.got, kSamples);
 			}
 			if (g_haveSeen[0] || g_haveSeen[1]) {
 				if (g_haveSeen[0]) {
@@ -933,6 +1066,10 @@ namespace FMST::UI
 				if (g_haveSeen[0] && g_haveSeen[1]) {
 					const float d = Diff();
 					TextColored(d < 0.015f ? kGreen : kWarn, "Difference: %.1f %%", d * 100.0f);
+					if (g_spread > 0.04f) {
+						SameLine();
+						TextColored(kWarn, "  (the spots moved %.0f %% while measuring)", g_spread * 100.0f);
+					}
 				}
 			}
 			if (!g_matchMessage.empty()) {
