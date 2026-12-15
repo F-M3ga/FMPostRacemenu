@@ -33,6 +33,12 @@ Everything with the game's hair shader: hair, brows, beards, wigs (also SMP hair
   Found by the mesh, node or texture name ("brow", "beard", "mustache", ...).
 - **Apply hair** changes only the hair. Presets, Keep and My look include the hair.
 
+## 0.6.2
+
+- One R G B row for skin, head and hair: with Exact colour on it is the colour it gets, with Exact colour off it is the
+  filter over the texture (white = unchanged, plus Tone). The recommended colours and favourites work in both: they no
+  longer switch Exact colour on; off, they set tone + filter that give that colour on an average skin texture.
+
 ## 0.6.1
 
 - One "Colours" block (skin, head and hair): recommended colours first, your favourites right under them, "Add a colour"

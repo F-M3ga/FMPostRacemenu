@@ -2,7 +2,7 @@
 includes("lib/commonlibsse-ng")
 
 set_project("FMPostRacemenu")
-set_version("0.6.1")
+set_version("0.6.2")
 set_license("MIT")
 set_languages("c++23")
 

@@ -204,15 +204,22 @@ namespace FMST::UI
 			return { &a_v.headTone, a_v.headColor, &a_v.headExact, a_v.headTarget, a_v.mode == kTextureMode, false, "head" };
 		}
 
+		// a swatch works with whatever is chosen: Exact colour on = the skin gets the swatch's colour,
+		// off = tone + colour (filter) that give the swatch's colour on an average skin texture
 		void UseSwatch(const ColourRef& a_c, const Palette::Swatch& a_s)
 		{
-			*a_c.tone = a_s.tone;
-			std::copy_n(a_s.color, 3, a_c.color);
-			if (a_s.hasRgb) {
-				std::copy_n(a_s.rgb, 3, a_c.target);
-				// skin: exact only in texture mode (shader mode uses tone + colour); hair: both modes
-				*a_c.exact = a_c.hair || a_c.texture;
+			const bool exact = *a_c.exact && (a_c.hair || a_c.texture);
+			if (exact) {
+				float rgb[3];
+				if (a_s.hasRgb) {
+					std::copy_n(a_s.rgb, 3, rgb);
+				} else {
+					Palette::Preview(a_s, rgb);
+				}
+				std::copy_n(rgb, 3, a_c.target);
 			} else {
+				*a_c.tone = a_s.tone;
+				std::copy_n(a_s.color, 3, a_c.color);
 				*a_c.exact = false;
 			}
 		}
@@ -272,7 +279,7 @@ namespace FMST::UI
 				PushID(static_cast<int>(1000 + i));
 				const auto sw = AsUsed(a_v, rec[i]);
 				if (SwatchButton("##rec", sw)) {
-					UseSwatch(a_v, sw);
+					UseSwatch(a_v, rec[i]);
 					picked = true;
 				}
 				if (BeginPopupContextItem("##recmenu")) {
@@ -460,19 +467,30 @@ namespace FMST::UI
 			if (exactAllowed) {
 				changed |= Checkbox(std::format("Exact colour##{}", a_c.id).c_str(), a_c.exact);
 				Tip(a_c.texture ?
-						"The mod measures the texture and makes it, as the game draws it, exactly the colour you pick (before light). "
-						"Palette colours with a hex code switch this on." :
+						"On: the R G B below is the colour it gets (the mod measures the texture; colour before light).\n"
+						"Off: the R G B below is a filter over the texture (white = unchanged), with Tone for lighter / darker.\n"
+						"The colours below work both ways." :
 						"Shader mode: sets the colour close to the picked one (the texture is not measured). Texture mode is exact.");
 			}
-			if (exactAllowed && *a_c.exact) {
-				SetNextItemWidth(-1.0f);
-				changed |= ColorEdit3(std::format("##target{}", a_c.id).c_str(), a_c.target, ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_PickerHueBar);
-				Tip("Click the square for RGB, HSV and Hex.");
-			} else {
+			// one R G B row: the colour it gets (exact) or the filter (normal)
+			const bool exact = exactAllowed && *a_c.exact;
+			Text("%s", exact ? std::format("{} colour (the colour it gets)", a_what).c_str() :
+			                   std::format("{} colour (filter over the texture, white = unchanged)", a_what).c_str());
+			SetNextItemWidth(exact ? -1.0f : -80.0f);
+			changed |= ColorEdit3(std::format("##rgb{}", a_c.id).c_str(), exact ? a_c.target : a_c.color,
+				ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_PickerHueBar);
+			Tip("Drag or double-click R, G or B to type a value; click the square for RGB, HSV and Hex.");
+			if (!exact) {
+				SameLine();
+				PushID(a_c.id);
+				if (Button("White")) {
+					a_c.color[0] = a_c.color[1] = a_c.color[2] = 1.0f;
+					changed = true;
+				}
+				PopID();
+				Tip("Back to no colour change.");
 				changed |= Slider(std::format("{} tone", a_what).c_str(), std::format("##tone{}", a_c.id).c_str(), a_c.tone, 0.0f, 2.0f,
 					"Below 1 darker, above 1 lighter.");
-				changed |= ColorRow(std::format("{} colour", a_what).c_str(), std::format("##color{}", a_c.id).c_str(), a_c.color,
-					"Multiplies the colour. White = unchanged.");
 			}
 			if (PaletteSection(a_c)) {
 				changed = true;
